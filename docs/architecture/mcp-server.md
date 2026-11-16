@@ -56,9 +56,7 @@ AI  → get_page_context
 直接编译 `../src/core` 的源码 —— 不走 npm 包依赖。这是 **A1（core 层零 chrome 依赖）
 当年留的口子在兑现**。如果规则的增删改查逻辑写在 React 组件里，这里就得整个重写一遍。
 
-**为什么写侧只有一条 `DISPATCH` 消息**：扩展里所有状态变更本来就只有
-`dispatch(command)` 一个入口（**A3**）。MCP 的每个写工具在 Node 侧翻译成 Command 就行，
-桥不需要为每个工具设计一条消息。校验、副作用、广播全在那一条路上，这边不重复实现。
+规则与设置写入由 `DISPATCH` 和 `DISPATCH_CONTROL` 进入同一个 `dispatch(command)`。使用新参数的写入通过后者发送，旧扩展会拒绝未知消息，使带保护条件的删除和保留设置的导入可以安全升级。采集清理、重放和页面引擎诊断在扩展端直接操作 Chrome API。
 
 | 文件 | 职责 |
 | --- | --- |
@@ -67,7 +65,9 @@ AI  → get_page_context
 | [`src/core/mcp/responseDetail.ts`](../../src/core/mcp/responseDetail.ts) | JSON 结构摘要、UTF-8 有界分段与游标续读，纯函数 |
 | [`src/hosts/background/mcpBridge.ts`](../../src/hosts/background/mcpBridge.ts) | 扩展侧 WS client：握手、重连、心跳、活动标签页过滤、翻译请求 |
 | [`mcp-server/src/bridge.ts`](../../mcp-server/src/bridge.ts) | WS server：三道安全校验、请求应答配对 |
-| [`mcp-server/src/tools.ts`](../../mcp-server/src/tools.ts) | 13 个 MCP 工具 + 首轮上下文 + 冲突检测 |
+| [`mcp-server/src/tools.ts`](../../mcp-server/src/tools.ts) | 请求读取、创建规则、响应变体与首轮上下文 |
+| [`mcp-server/src/controlTools.ts`](../../mcp-server/src/controlTools.ts) | 项目、分组、规则整理、配置和应用设置 |
+| [`mcp-server/src/pageTools.ts`](../../mcp-server/src/pageTools.ts) | 请求清理、重放和页面引擎诊断 |
 | [`mcp-server/src/prompts.ts`](../../mcp-server/src/prompts.ts) | 3 条 Prompts —— 客户端不认 `instructions` 时的兜底入口 |
 | [`mcp-server/src/install.ts`](../../mcp-server/src/install.ts) | JSON / Codex CLI / DSH YAML 三类客户端适配，预览、备份与原子写入 |
 | [`mcp-server/e2e.mjs`](../../mcp-server/e2e.mjs) | MCP 协议端到端冒烟，跑的是编译产物 |
@@ -200,37 +200,9 @@ Kimi Code 的生效提示是新建会话，DSH 是重启对应 profile，不再�
 
 ### 工具集
 
-**读侧**（`readOnlyHint`）
+当前参数及用法见 [功能与工具清单](../reference/mcp-capabilities.md) 和 [MCP 使用指南](../guides/mcp-usage.md)。
 
-| 工具 | 用途 |
-| --- | --- |
-| `get_page_context` | Agent 首次调用：只读最后聚焦窗口的活动标签页，返回页面、状态、关键异常/未 Mock 请求、相关规则和下一步建议 |
-| `list_recent_requests` | 全部标签页最近发了什么。`only_unmocked: true` 直接回答「缺哪个 mock」 |
-| `get_request_detail` | 默认 `schema` 返回有界 JSON 结构摘要；显式 `sample` / `full` 才读原始内容，单次硬上限 64 KiB，可按 `nextCursor` 续读 |
-| `list_rules` | 现有规则与变体 |
-| `list_shell_templates` | 可用的响应外壳 |
-| `get_status` | 总开关、生效规则数、读侧是否可用 |
-
-**写侧**
-
-| 工具 | 用途 |
-| --- | --- |
-| `create_mock` | 新建规则。三种 body 类型、自定义响应头、`behavior`（超时/断网）、**一次建多个变体** |
-| `add_variant` | 给已有规则追加一份响应（不覆盖原来的）|
-| `update_mock` | 改某个变体的响应（默认改当前生效的）。只覆盖显式传入的字段 |
-| `toggle_mock` | 临时停用 |
-| `delete_mock` | 删除（标了 `destructiveHint`） |
-| `set_active_variant` | 切换变体 —— 测空态、测报错靠它 |
-| `set_global_enabled` | 总开关（关掉时会提醒有几个虚拟接口会真的 404）|
-
-工具描述里刻意写了**什么时候不该用它**（比如 `update_mock` 会说明它是覆盖、
-想保留原数据该用 `add_variant`），AI 靠这些描述做判断，写清楚比写全更重要。
-
-**工具能表达的东西不能比 UI 少。** 第一版漏了 `headers` 和 `behavior`，
-于是「模拟请求超时」「模拟断网」这类最常见的测试场景 AI 根本做不到，
-只能让用户自己去点 —— 那 MCP 就白做了一半。
-
-多 Agent、首轮效率和免绝对路径配置的后续取舍见 [MCP v2 架构评审](./mcp-v2-review.md)。
+请求重放由扩展持有原始快照，MCP 传输采集 ID。扩展检查读权限、域名白名单、活动标签页、当前 frame 对应的文档和可见性。只有仍在页面中的原文档可以发起请求。实际响应通过既有采集与脱敏通道读取。配对码从扩展返回的状态中清除。MCP 配置导入保留本机设置。
 
 ### 冲突检测
 

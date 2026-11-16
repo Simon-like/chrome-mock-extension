@@ -278,3 +278,9 @@ AI → create_virtual_endpoint 造一个贴合参数结构的分页响应
 - [Use WebSockets in service workers — Chrome for Developers](https://developer.chrome.com/docs/extensions/how-to/web-platform/websockets)
 - [The extension service worker lifecycle — Chrome for Developers](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle)
 - [What's new in Chrome 116 for Extensions](https://developer.chrome.com/blog/chrome-116-beta-whats-new-for-extensions)
+
+## 2026-11-16 MCP 控制交付记录
+
+项目与分组、规则和变体、请求复用、引擎诊断、应用设置及 Mock 配置迁移已通过 MCP 接入。清理全停用分组时，删除可在写入时核对组内规则启用状态；删除默认保留组内规则。配对和请求读取权限通过扩展设置配置。
+
+操作入口与参数见 [MCP 功能清单](../../reference/mcp-capabilities.md)，测试结果见 [交付快照](../../delivery/snapshots/2026-11-16-project-status.md)。

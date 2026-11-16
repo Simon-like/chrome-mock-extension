@@ -11,7 +11,7 @@
 | 提一个新功能 | [文档治理规则](./governance/documentation-policy.md) → [PRD 模板](./governance/templates/prd-template.md) |
 | 做技术方案 | 已批准 PRD → [Design 模板](./governance/templates/design-template.md) → 必要时补 ADR / Spike |
 | 开发和调试插件 | [开发工作流](./guides/development-workflow.md) |
-| 接入 MCP | [MCP 使用指南](./guides/mcp-usage.md) |
+| 接入 MCP | [MCP 使用指南](./guides/mcp-usage.md) → [功能与工具清单](./reference/mcp-capabilities.md) |
 | 查 Mock 模板语法 | [Mock 模板语法](./reference/mock-template-syntax.md) |
 | 了解某个历史阶段 | [交付与历史快照](./delivery/README.md) |
 
@@ -47,4 +47,4 @@
 - MCP 设计：[MCP Server](./architecture/mcp-server.md)
 - 功能定义：[PRD-0001 AI 协同与虚拟接口](./product/prds/PRD-0001-ai-collaboration-and-virtual-endpoints.md)、[PRD-0002 信息架构重构](./product/prds/PRD-0002-information-architecture.md)
 
-> 注意：2026-08-07 之后的实现变化尚未形成新的项目状态快照。需要判断“现在是否已经实现”时，不要只读旧交接文档，应同时检查代码和测试。
+> 注意：当前 MCP 覆盖见 [功能与工具清单](./reference/mcp-capabilities.md)。各阶段交付见 [状态快照](./delivery/README.md)。

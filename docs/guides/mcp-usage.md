@@ -168,6 +168,11 @@ AI 会自己走完：看页面缺什么 → 对齐真实数据结构 → 写进�
 | 「mock 怎么没生效」 | `get_status` 看总开关和规则数 |
 | 「给它加个空数据的情况」 | `add_variant`，之后 `set_active_variant` 切 |
 | 「模拟一下请求超时 / 断网」 | `behavior: "timeout"` / `"networkError"` |
+| 「列出这个项目里全停用的分组」 | `list_projects` 找项目 ID，再用 `list_groups` 按项目与 `state: "disabled"` 筛选 |
+| 「删除这些全停用的分组，保留规则」 | 用 `delete_group` 逐组删除，传 `only_disabled: true`，默认把规则移到未分组 |
+| 「把购物车这几条规则停掉」 | 用 `list_rules` 定位 ID，随后调用 `toggle_rules` |
+| 「用刚刚那条请求做 Mock，顺带加空态」 | 用 `create_mock_from_request` 从脱敏响应生成规则和预设 |
+| 「重新发送刚才那条请求」 | 用 `replay_request` 在原始页面发起，再查最新请求确认结果 |
 
 ### 改了代码怎么办
 
@@ -198,7 +203,7 @@ cd mcp-server && npm run build     # ① 重新编译
 | 层 | 是什么 | 谁保证 |
 | --- | --- | --- |
 | ① `instructions` | Server 上的一段说明，客户端连上时**自动注入 AI 上下文** | 大多数客户端（Claude Code 实测有效）|
-| ② 工具描述 | 13 个工具各自的说明 | **一定会被 AI 看到** |
+| ② 工具描述 | 每个工具的用途与参数 | **一定会被 AI 看到** |
 | ③ Prompts | 3 条可点的操作指引，客户端一般显示成条目/斜杠命令 | 不认 ① 的客户端靠它兜底 |
 
 ①里写的不是「有哪些工具」（②本来就有），而是**什么时候该想起用它们**：
@@ -227,28 +232,9 @@ cd mcp-server && npm run build     # ① 重新编译
 
 ## 3. 工具清单
 
-**读侧**（只读，不改任何东西）
+[功能与工具清单](../reference/mcp-capabilities.md) 提供插件操作频率、MCP 覆盖和参数参考。
 
-| 工具 | 说明 |
-| --- | --- |
-| `get_page_context` | **首选入口**：只读最后聚焦窗口的活动标签页，返回页面、状态、关键异常/未 Mock 请求、相关规则和下一步 |
-| `list_recent_requests` | 全部标签页最近的请求，最新在前。支持 `only_unmocked` / `url_filter` |
-| `get_request_detail` | 默认 `schema` 返回 JSON 结构摘要；`sample` / `full` 显式读原文，单次最多 64 KiB，用 `nextCursor` 续读 |
-| `list_rules` | 现有规则与变体 |
-| `list_shell_templates` | 可用的响应外壳 |
-| `get_status` | 总开关、生效规则数、读侧是否可用 |
-
-**写侧**
-
-| 工具 | 说明 |
-| --- | --- |
-| `create_mock` | 新建规则。默认按活动页域名创建/复用项目、按接口路径创建/复用分组；支持三种 body 类型、自定义响应头、超时/断网与多变体。建完会自动检查冲突 |
-| `add_variant` | 给已有规则**追加**一份响应（原来的不丢）。测空态/错误态用它 |
-| `update_mock` | 改某个变体的响应。⚠️ 是**覆盖**，想保留原数据用 `add_variant` |
-| `toggle_mock` | 临时停用（保留规则）|
-| `delete_mock` | 删除，**不可撤销** |
-| `set_active_variant` | 切换变体 |
-| `set_global_enabled` | 总开关 |
+本地开发使用 `npm run build` 更新扩展，并在 `chrome://extensions` 重新加载。用 `npm --prefix mcp-server run build` 生成 MCP 单文件产物。如果客户端通过 `npx -y mock-studio-mcp` 启动，可暂时把启动命令改成 `node`，参数使用本地 `mcp-server/dist/bundle/mock-studio-mcp.mjs` 的绝对路径，随后重启客户端。配对码和端口继续使用扩展里的现有设置。
 
 ---
 
