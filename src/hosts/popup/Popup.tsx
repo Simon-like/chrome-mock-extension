@@ -11,6 +11,8 @@ import { Switch } from '@ui/Switch.js';
 import type { Rule } from '@core/types.js';
 import { selectPageRules } from '@core/store/pageRules.js';
 import { fetchCaptures } from '@shared/rpc.js';
+import { probeTabDynamicSupport, readTabEngineStats } from '@shared/pageDiagnostics.js';
+import type { EngineStats } from '@shared/bridge.js';
 
 interface PageContext {
   host: string;
@@ -184,34 +186,12 @@ function DynamicProbe() {
   );
 }
 
-/** 必须在 MAIN world 跑：受不受 CSP 管，取决于代码在【页面的】realm 里执行 */
-async function probeDynamicSupport(): Promise<{ available: boolean; reason?: string }> {
+async function probeDynamicSupport() {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id || !/^https?:/.test(tab.url ?? '')) {
-      return { available: false, reason: '当前标签页不是 http(s) 页面' };
-    }
-    const results = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      world: 'MAIN',
-      func: () => {
-        const api = (
-          window as unknown as {
-            __MOCK_STUDIO__?: { probeDynamicSupport(): { available: boolean; reason?: string } };
-          }
-        ).__MOCK_STUDIO__;
-        if (!api) return { available: false, reason: '引擎未注入，请刷新页面' };
-        return api.probeDynamicSupport();
-      },
-    });
-    return (
-      (results[0]?.result as { available: boolean; reason?: string } | undefined) ?? {
-        available: false,
-        reason: '探测无返回',
-      }
-    );
-  } catch (e) {
-    return { available: false, reason: (e as Error).message };
+    return probeTabDynamicSupport(tab);
+  } catch (error) {
+    return { available: false, reason: (error as Error).message };
   }
 }
 
@@ -250,33 +230,10 @@ function RuleRow({ rule, onToggle }: { rule: Rule; onToggle: (enabled: boolean) 
   );
 }
 
-interface EngineStats {
-  observed: number;
-  mocked: number;
-  rulesLoaded: number;
-  missedBeforeReady: number;
-}
-
-/**
- * 读取当前页面引擎的运行统计。
- *
- * 注意必须注入到页面的 MAIN world 去读 —— popup 自己是扩展页面，
- * 它的 window 上没有 __MOCK_STUDIO__。
- */
 async function readEngineStats(): Promise<EngineStats | null> {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id || !/^https?:/.test(tab.url ?? '')) return null;
-
-    const results = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      world: 'MAIN',
-      func: () => {
-        const api = (window as unknown as { __MOCK_STUDIO__?: { stats: unknown } }).__MOCK_STUDIO__;
-        return api ? api.stats : null;
-      },
-    });
-    return (results[0]?.result as EngineStats | null) ?? null;
+    return readTabEngineStats(tab);
   } catch {
     return null;
   }

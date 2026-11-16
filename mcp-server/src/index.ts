@@ -102,7 +102,11 @@ async function main(): Promise<void> {
         '  测空态/报错/超时 → create_mock 传多个 variants，或 add_variant，再 set_active_variant 切\n' +
         '  模拟超时/断网 → behavior: "timeout" / "networkError"\n' +
         '  改已有 mock → update_mock（是覆盖）；想保留原数据则用 add_variant\n' +
-        '  mock 没生效 → get_status 看总开关，list_rules 看规则是否被遮蔽\n\n' +
+        '  mock 没生效 → get_page_engine_status 查页面引擎，list_rule_conflicts 查匹配遮蔽\n' +
+        '  从请求生成 mock → create_mock_from_request，使用脱敏快照\n' +
+        '  按名称管理项目或分组 → 先 list_projects / list_groups 查 ID，再调用对应工具\n' +
+        '  清理未启用分组 → list_groups(state:"disabled")，delete_group(only_disabled:true)，默认保留规则\n' +
+        '  批量整理规则 → 先 list_rules 筛选 ID，再用 toggle_rules / move_rules / delete_rules\n\n' +
         '【要知道的边界】\n' +
         '  · 请求记录里的 token/cookie/邮箱/手机号已被强制打码，\n' +
         '    redacted 为 true 表示这条你看到的不是全貌\n' +

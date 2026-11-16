@@ -30,7 +30,9 @@ import type { BridgeData, RedactedCapture } from '../../src/shared/bridge.js';
 import type { MockStore, Rule } from '../../src/core/types.js';
 import type { Command } from '../../src/core/command/types.js';
 import { createRuleDraft, createResponseSpec } from '../../src/core/store/defaults.js';
-import { findShadowedRules } from '../../src/core/store/validate.js';
+import { findShadowedRules, validateRule } from '../../src/core/store/validate.js';
+import { captureToRuleDraft } from '../../src/core/capture/toRule.js';
+import { selectPageRules } from '../../src/core/store/pageRules.js';
 import { matchHostScope } from '../../src/core/engine/matcher.js';
 import {
   deriveGroupName,
@@ -42,8 +44,14 @@ import {
 } from '../../src/core/store/organize.js';
 import { presentCaptureDetail } from '../../src/core/mcp/responseDetail.js';
 import type { ResponseSpec } from '../../src/core/types.js';
-
-type Json = { content: { type: 'text'; text: string }[]; isError?: boolean };
+import {
+  registerOrganizationTools,
+  registerRuleControlTools,
+  registerSettingsTools,
+  toolJson as json,
+  type ToolResult as Json,
+} from './controlTools.js';
+import { registerPageTools } from './pageTools.js';
 
 /**
  * 一份响应的完整可配项 —— 和 UI 上能填的东西一一对应。
@@ -70,6 +78,7 @@ const variantShape = {
     ),
   shell_template_id: z
     .string()
+    .nullable()
     .optional()
     .describe('响应外壳 id，见 list_shell_templates。填了 body 就只写业务数据'),
 };
@@ -81,23 +90,32 @@ type VariantInput = {
   delay_ms?: number;
   headers?: Record<string, string>;
   behavior?: 'normal' | 'timeout' | 'networkError';
-  shell_template_id?: string;
+  shell_template_id?: string | null;
 };
 
 function toResponseSpec(v: VariantInput): ResponseSpec {
-  return createResponseSpec({
-    status: v.status ?? 200,
-    body: v.body,
-    bodyType: v.body_type ?? 'static',
-    delayMs: v.delay_ms ?? 0,
-    headers: v.headers ?? {},
-    behavior: v.behavior ?? 'normal',
-    shellTemplateId: v.shell_template_id ?? null,
-  });
+  return createResponseSpec({ behavior: 'normal', ...toResponsePatch(v) });
+}
+
+function toResponsePatch(a: Partial<VariantInput>): Partial<ResponseSpec> {
+  return {
+    ...(a.status !== undefined ? { status: a.status } : {}),
+    ...(a.body !== undefined ? { body: a.body } : {}),
+    ...(a.body_type !== undefined ? { bodyType: a.body_type } : {}),
+    ...(a.delay_ms !== undefined ? { delayMs: a.delay_ms } : {}),
+    ...(a.headers !== undefined ? { headers: a.headers } : {}),
+    ...(a.behavior !== undefined ? { behavior: a.behavior } : {}),
+    ...(a.shell_template_id !== undefined
+      ? { shellTemplateId: a.shell_template_id || null }
+      : {}),
+  };
+}
+
+function missingBody(): never {
+  throw new Error('请提供 body 或至少一个响应变体');
 }
 
 const text = (s: string): Json => ({ content: [{ type: 'text', text: s }] });
-const json = (v: unknown): Json => text(JSON.stringify(v, null, 2));
 
 export function registerTools(server: McpServer, bridge: BridgeTransport): void {
   /** 所有工具共用的错误处理：把异常变成 AI 看得懂的文本，而不是协议层错误 */
@@ -120,6 +138,10 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
   };
 
   const dispatch = (command: Command) => bridgeDispatch(bridge, command);
+  registerOrganizationTools(server, { getState, dispatch, guard });
+  registerRuleControlTools(server, { getState, dispatch, guard });
+  registerSettingsTools(server, { getState, dispatch, guard });
+  registerPageTools(server, bridge, guard);
 
   // ═══════════════════════════════════════════════════
   // 读侧
@@ -165,6 +187,11 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
         )
         .slice(0, 8);
 
+      const { rules: pageRules, ...pageRuleCounts } = selectPageRules(
+        store,
+        hostFromPageUrl(captureData.page?.url) || null,
+        captureData.entries.flatMap((entry) => entry.ruleId ? [entry.ruleId] : []),
+      );
       const recommendedNext: string[] = [];
       if (!store.enabled) recommendedNext.push('Mock 总开关已关闭：需要 mock 时调用 set_global_enabled。');
       if (captureData.readDisabled) {
@@ -197,6 +224,7 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
         },
         requests: captureData.readDisabled ? [] : important.map(brief),
         relevantRules: relevantRules.map(ruleBrief),
+        pageRules: { ...pageRuleCounts, total: pageRules.length, rules: pageRules.slice(0, 8).map(ruleBrief) },
         recommendedNext,
         note: '响应只含预览；用 get_request_detail 默认读取结构摘要，确需原文再选 sample/full。',
       });
@@ -213,6 +241,7 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
         '返回的 URL 与响应体已强制脱敏（token/cookie 等被打码），redacted 为 true 表示本条有内容被隐去。',
       inputSchema: {
         limit: z.number().int().min(1).max(200).optional().describe('返回条数，默认 30'),
+        active_tab: z.boolean().optional().describe('只看最后聚焦窗口的活动标签页，默认查询全部标签页'),
         url_filter: z.string().optional().describe('只看 URL 含该子串的请求'),
         only_unmocked: z
           .boolean()
@@ -226,6 +255,7 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
       const d = (await bridge.request({
         type: 'GET_CAPTURES',
         limit: a.limit,
+        activeTab: a.active_tab,
         urlFilter: a.url_filter,
         onlyMocked: a.only_mocked,
         onlyUnmocked: a.only_unmocked,
@@ -246,6 +276,7 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
       return json({
         total: d.total,
         showing: d.entries.length,
+        ...(a.active_tab ? { page: d.page ?? null } : {}),
         requests: d.entries.map(brief),
       });
     }),
@@ -301,23 +332,26 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
         '列出当前所有 mock 规则及其变体。改规则前先调它拿 id；' +
         '也用来回答「现在哪些接口被 mock 了」。',
       inputSchema: {
-        url_filter: z.string().optional().describe('只看匹配串含该子串的规则'),
+        url_filter: z.string().optional().describe('只看名称或匹配串含该子串的规则'),
+        project_id: z.string().nullable().optional().describe('null 查全局规则'),
+        group_id: z.string().nullable().optional().describe('null 查未分组规则'),
+        enabled: z.boolean().optional(),
       },
       annotations: { readOnlyHint: true },
     },
     guard(async (a) => {
       const store = await getState();
-      let rules = store.rules;
-      if (a.url_filter) {
-        const kw = a.url_filter.toLowerCase();
-        rules = rules.filter(
-          (r) => r.match.url.toLowerCase().includes(kw) || r.name.toLowerCase().includes(kw),
-        );
-      }
+      const kw = a.url_filter?.toLowerCase();
+      const rules = store.rules.map((rule, index) => ({ rule, index })).filter(({ rule }) =>
+        (!kw || rule.match.url.toLowerCase().includes(kw) || rule.name.toLowerCase().includes(kw)) &&
+        (a.project_id === undefined || rule.projectId === a.project_id) &&
+        (a.group_id === undefined || rule.groupId === a.group_id) &&
+        (a.enabled === undefined || rule.enabled === a.enabled),
+      );
       return json({
         globalEnabled: store.enabled,
         total: rules.length,
-        rules: rules.map(ruleBrief),
+        rules: rules.map(({ rule, index }) => ({ ...ruleBrief(rule), index })),
       });
     }),
   );
@@ -400,6 +434,7 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
           .describe('默认 true：按活动页域名和接口业务路径自动创建/复用项目与分组'),
         kind: z.enum(['override', 'virtual']).optional().describe('默认 override'),
         ...variantShape,
+        body: variantShape.body.optional().describe('单响应模式必填；使用 variants 时省略'),
         variants: z
           .array(z.object({ name: z.string().describe('变体名，如「空数据」「报错」'), ...variantShape }))
           .optional()
@@ -410,10 +445,9 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
       },
     },
     guard(async (a) => {
-      const variants =
-        a.variants && a.variants.length > 0
-          ? a.variants.map((v) => ({ name: v.name, response: toResponseSpec(v) }))
-          : [{ name: '默认', response: toResponseSpec(a) }];
+      const variants = a.variants?.length
+        ? a.variants.map((v) => ({ name: v.name, response: toResponseSpec(v) }))
+        : [{ name: '默认', response: toResponseSpec({ ...a, body: a.body ?? missingBody() }) }];
 
       const before = await getState();
       const placement = await ensurePlacement({
@@ -459,6 +493,54 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
     }),
   );
 
+  server.registerTool('create_mock_from_request', {
+    description: '从已采集请求生成覆盖规则，复用脱敏响应和请求方法、路径、域名。可一并生成空数据和报错变体。',
+    inputSchema: {
+      id: z.string().min(1).describe('已采集的请求 ID'),
+      name: z.string().trim().min(1).optional(),
+      project_id: z.string().min(1).optional(),
+      group_id: z.string().min(1).optional(),
+      with_presets: z.boolean().optional().describe('默认 true，创建空数据和报错变体'),
+      body: z.string().optional().describe('可提供完整响应替换快照；原始采集被截断时必填'),
+    },
+  }, guard(async (a) => {
+    const data = await bridge.request({ type: 'GET_CAPTURE_DETAIL', captureId: a.id });
+    if (data.kind !== 'captureDetail') throw new Error('扩展未返回请求详情');
+    if (data.readDisabled) throw new Error('请求读取已关闭');
+    const entry = data.entry;
+    if (!entry) throw new Error('请求不存在或不可见');
+    if (entry.truncated && a.body === undefined) throw new Error('采集响应已截断，请提供完整 body');
+    const store = await getState();
+    const draft = captureToRuleDraft({ ...entry, body: a.body ?? entry.body }, {
+      shellTemplates: store.shellTemplates,
+      withPresetVariants: a.with_presets ?? true,
+    });
+    if (a.name !== undefined) draft.name = a.name;
+    for (const variant of draft.variants) variant.response.shellTemplateId ??= 'shell-raw';
+    const issues = validateRule(draft);
+    const errors = issues.filter((issue) => issue.level === 'error');
+    if (errors.length) throw new Error(errors.map((issue) => issue.message).join('；'));
+
+    const placement = await ensurePlacement({
+      store, url: draft.match.url, hosts: draft.match.hosts, projectId: a.project_id,
+      groupId: a.group_id, autoOrganize: true, bridge, dispatch,
+    });
+    const result = await dispatch({
+      type: 'CREATE_RULE',
+      payload: { draft: { ...draft, projectId: placement.projectId, groupId: placement.groupId } },
+    });
+    return json({
+      ...result,
+      name: draft.name,
+      usedRedactedCapture: entry.redacted && a.body === undefined,
+      warnings: [
+        ...issues.map((issue) => issue.message),
+        ...duplicateNotes(store, draft.match.url, draft.match.methods),
+        ...shadowNotes(await getState(), result.createdId ?? ''),
+      ],
+    });
+  }));
+
   server.registerTool(
     'add_variant',
     {
@@ -475,6 +557,7 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
           .optional()
           .describe('建完是否立刻切过去，默认 true。想先建着不影响页面就传 false'),
         ...variantShape,
+        body: variantShape.body.optional().describe('省略时复制当前变体，再应用明确给出的其他字段'),
       },
     },
     guard(async (a) => {
@@ -482,17 +565,19 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
       const rule = store.rules.find((x) => x.id === a.rule_id);
       if (!rule) return { ...text(`没有 id 为 ${a.rule_id} 的规则`), isError: true };
 
-      await dispatch({
+      const result = await dispatch({
         type: 'CREATE_VARIANT',
         payload: {
           ruleId: a.rule_id,
           name: a.name,
-          response: toResponseSpec(a),
+          ...(a.body !== undefined
+            ? { response: toResponseSpec({ ...a, body: a.body }) }
+            : { responsePatch: toResponsePatch(a) }),
           activate: a.activate ?? true,
         },
       });
       return text(
-        `✅ 已给规则「${rule.name}」加上变体「${a.name}」` +
+        `✅ 已给规则「${rule.name}」加上变体「${a.name}」（id: ${result.createdId}）` +
           (a.activate === false ? '（未切换，当前仍是原来那份）' : '，并已切为生效') +
           '。让用户刷新页面生效。',
       );
@@ -515,13 +600,9 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
           .optional()
           .describe('要改哪个变体，不填则改当前生效的那个。id 见 list_rules'),
         variant_name: z.string().optional().describe('顺便给变体改个名'),
-        status: z.number().int().min(100).max(599).optional(),
-        body: z.string().optional(),
-        body_type: z.enum(['static', 'mockjs', 'dynamic']).optional(),
-        delay_ms: z.number().int().min(0).optional(),
-        headers: z.record(z.string(), z.string()).optional(),
-        behavior: z.enum(['normal', 'timeout', 'networkError']).optional(),
-        shell_template_id: z.string().optional(),
+        ...variantShape,
+        body: variantShape.body.optional(),
+        shell_template_id: variantShape.shell_template_id.describe('null 清除变体外壳'),
       },
     },
     guard(async (a) => {
@@ -538,26 +619,13 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
       }
 
       // 只覆盖显式传进来的字段，其余保持原样 —— 传了 body 就不该把 delay 也重置掉
-      const patched = {
-        ...target.response,
-        ...(a.status !== undefined ? { status: a.status } : {}),
-        ...(a.body !== undefined ? { body: a.body } : {}),
-        ...(a.body_type !== undefined ? { bodyType: a.body_type } : {}),
-        ...(a.delay_ms !== undefined ? { delayMs: a.delay_ms } : {}),
-        ...(a.headers !== undefined ? { headers: a.headers } : {}),
-        ...(a.behavior !== undefined ? { behavior: a.behavior } : {}),
-        ...(a.shell_template_id !== undefined
-          ? { shellTemplateId: a.shell_template_id || null }
-          : {}),
-      };
-
       await dispatch({
         type: 'UPDATE_VARIANT',
         payload: {
           ruleId: a.id,
           variantId: target.id,
           patch: {
-            response: patched,
+            response: toResponsePatch(a),
             ...(a.variant_name !== undefined ? { name: a.variant_name } : {}),
           },
         },
@@ -652,12 +720,39 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
  * 反推这个类型，绕了一大圈还推成了 never。类型能直接写清楚时就别推导。
  */
 async function bridgeDispatch(bridge: BridgeTransport, command: Command) {
-  const d = (await bridge.request({ type: 'DISPATCH', command })) as Extract<
-    BridgeData,
-    { kind: 'dispatch' }
-  >;
+  const type = usesExtendedCommand(command) ? 'DISPATCH_CONTROL' : 'DISPATCH';
+  let data: BridgeData;
+  try {
+    data = await bridge.request({ type, command });
+  } catch (error) {
+    if (type === 'DISPATCH_CONTROL' && (error as Error).message.includes('未知的请求类型')) {
+      throw new Error('该操作需要更新并重新加载 Chrome 中的 Mock Studio 扩展');
+    }
+    throw error;
+  }
+  if (data.kind !== 'dispatch') throw new Error('扩展返回了无效的命令结果');
+  const d = data;
   if (!d.result.ok) throw new Error(d.result.error ?? '命令被拒绝');
   return d.result;
+}
+
+function usesExtendedCommand(command: Command): boolean {
+  switch (command.type) {
+    case 'CREATE_PROJECT':
+      return command.payload.hostScope !== undefined || command.payload.defaultShellTemplateId !== undefined;
+    case 'DELETE_GROUP':
+      return command.payload.onlyDisabled === true;
+    case 'TOGGLE_GROUP':
+      return command.payload.projectId !== undefined;
+    case 'UPDATE_RULE':
+      return command.payload.matchPatch !== undefined;
+    case 'CREATE_VARIANT':
+      return command.payload.responsePatch !== undefined;
+    case 'IMPORT_STORE':
+      return command.payload.preserveSettings === true;
+    default:
+      return false;
+  }
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -736,6 +831,9 @@ function brief(e: RedactedCapture) {
     status: e.status,
     mocked: e.mocked,
     ruleName: e.ruleName,
+    variantId: e.variantId,
+    variantName: e.variantName,
+    bodyGen: e.bodyGen,
     redacted: e.redacted,
     bodyPreview: e.body ? e.body.slice(0, 200) : null,
   };

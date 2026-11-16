@@ -32,7 +32,8 @@ export type UiResponse =
 /** SW 主动推给 UI 的广播 */
 export type SwBroadcast =
   | { type: 'STATE_CHANGED'; store: MockStore }
-  | { type: 'CAPTURE_ADDED'; entry: CapturedRequest };
+  | { type: 'CAPTURE_ADDED'; entry: CapturedRequest }
+  | { type: 'CAPTURES_CLEARED'; tabId?: number };
 
 // ───────────────────────────────────────────────────────────
 // 页面内：MAIN world ↔ ISOLATED（window.postMessage）

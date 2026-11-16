@@ -47,7 +47,7 @@ export function validateRule(rule: Rule | RuleDraft): ValidationIssue[] {
   return issues;
 }
 
-function validateMatch(m: MatchCondition): ValidationIssue[] {
+export function validateMatch(m: MatchCondition): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
 
   if (!m.url?.trim()) {

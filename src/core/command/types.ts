@@ -11,7 +11,7 @@
  * 操作日志、撤销重做，以及把 MCP 工具调用直接翻译成 Command。
  */
 
-import type { Group, Project, ResponseSpec, Rule, RuleDraft, Settings } from '../types.js';
+import type { Group, MatchCondition, Project, ResponseSpec, Rule, RuleDraft, Settings } from '../types.js';
 
 export type Command =
   // ── 规则 ──
@@ -28,6 +28,7 @@ export type Command =
       payload: {
         id: string;
         patch: Partial<Omit<Rule, 'id' | 'meta' | 'variants' | 'activeVariantId'>>;
+        matchPatch?: Partial<MatchCondition>;
       };
     }
   | { type: 'DELETE_RULE'; payload: { id: string } }
@@ -64,6 +65,7 @@ export type Command =
         name: string;
         /** 缺省则复制当前生效变体的响应 */
         response?: ResponseSpec;
+        responsePatch?: Partial<ResponseSpec>;
         /** 建完是否立刻切过去，默认 true */
         activate?: boolean;
       };
@@ -79,7 +81,10 @@ export type Command =
   | { type: 'DELETE_VARIANT'; payload: { ruleId: string; variantId: string } }
   | { type: 'REORDER_VARIANT'; payload: { ruleId: string; variantId: string; toIndex: number } }
   // ── 项目 ──
-  | { type: 'CREATE_PROJECT'; payload: { name: string; activate?: boolean } }
+  | {
+      type: 'CREATE_PROJECT';
+      payload: { name: string; activate?: boolean; hostScope?: Project['hostScope']; defaultShellTemplateId?: string | null };
+    }
   | { type: 'UPDATE_PROJECT'; payload: { id: string; patch: Partial<Omit<Project, 'id'>> } }
   /**
    * 删除项目。cascade 决定其下的分组与规则怎么办：
@@ -97,15 +102,18 @@ export type Command =
    *   'detach'（默认）—— 移到「未分组」，规则保留
    *   'cascade'       —— 连同规则一起删除
    */
-  | { type: 'DELETE_GROUP'; payload: { id: string; cascade?: 'detach' | 'cascade' } }
+  | { type: 'DELETE_GROUP'; payload: { id: string; cascade?: 'detach' | 'cascade'; onlyDisabled?: boolean } }
   /** 批量启用/停用组内规则。id 传 null 表示「未分组」那一堆 */
-  | { type: 'TOGGLE_GROUP'; payload: { id: string | null; enabled: boolean } }
+  | { type: 'TOGGLE_GROUP'; payload: { id: string | null; enabled: boolean; projectId?: string | null } }
   | { type: 'REORDER_GROUP'; payload: { id: string; toIndex: number } }
   // ── 全局 ──
   | { type: 'SET_GLOBAL_ENABLED'; payload: { enabled: boolean } }
   | { type: 'UPDATE_SETTINGS'; payload: { patch: Partial<Settings> } }
   // ── 导入导出 ──
-  | { type: 'IMPORT_STORE'; payload: { raw: unknown; mode: 'replace' | 'merge' } }
+  | {
+      type: 'IMPORT_STORE';
+      payload: { raw: unknown; mode: 'replace' | 'merge'; preserveSettings?: boolean };
+    }
   // ── 运行时统计 ──
   | { type: 'RECORD_HIT'; payload: { ruleId: string; at: number } };
 

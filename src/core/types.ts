@@ -20,7 +20,7 @@ export type HttpMethod =
   | 'HEAD'
   | 'OPTIONS';
 
-export const HTTP_METHODS: readonly HttpMethod[] = [
+export const HTTP_METHODS = [
   'GET',
   'POST',
   'PUT',
@@ -28,7 +28,7 @@ export const HTTP_METHODS: readonly HttpMethod[] = [
   'PATCH',
   'HEAD',
   'OPTIONS',
-] as const;
+] as const satisfies readonly HttpMethod[];
 
 /** URL 匹配模式（F2） */
 export type UrlMode = 'contains' | 'wildcard' | 'regex';

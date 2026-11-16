@@ -16,6 +16,8 @@ import { dirname, resolve } from 'node:path';
 import WebSocket from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { reduce } from './dist/src/core/command/reducer.js';
+import { createDefaultStore, createResponseSpec } from './dist/src/core/store/defaults.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER = resolve(HERE, 'dist/mcp-server/src/index.js');
@@ -79,6 +81,7 @@ function fakeExtension({ port, token, origin = 'chrome-extension://abcdefghijklm
           let list = state.captures;
           if (msg.activeTab) list = list.filter((e) => e.tabId === 7);
           if (msg.onlyUnmocked) list = list.filter((e) => !e.mocked);
+          if (msg.onlyMocked) list = list.filter((e) => e.mocked);
           return reply({
             kind: 'captures',
             entries: [...list].reverse(),
@@ -93,23 +96,30 @@ function fakeExtension({ port, token, origin = 'chrome-extension://abcdefghijklm
             kind: 'captureDetail',
             entry: state.captures.find((e) => e.id === msg.captureId) ?? null,
           });
+        case 'DISPATCH_CONTROL':
+          if (state.legacy) {
+            return ws.send(JSON.stringify({ id: msg.id, ok: false, error: '未知的请求类型' }));
+          }
+          // fall through
         case 'DISPATCH': {
           state.dispatched.push(msg.command);
-          // 真的落库，否则「建完再读一次 state」的冲突检测永远看不到新规则
-          let createdId;
-          if (msg.command.type === 'CREATE_RULE') {
-            const d = msg.command.payload.draft;
-            createdId = `new-rule-${++state.seq}`;
-            state.store.rules.push({
-              ...d,
-              id: createdId,
-              variants: d.variants.map((v, i) => ({ ...v, id: `${createdId}-v${i}` })),
-              activeVariantId: `${createdId}-v0`,
-              meta: { createdAt: 0, updatedAt: 0, source: 'manual', hitCount: 0, lastHitAt: null },
-            });
-          }
-          return reply({ kind: 'dispatch', result: { ok: true, createdId } });
+          const { store, result } = reduce(state.store, msg.command, {
+            idFactory: () => `e2e-${++state.seq}`,
+            now: Date.now,
+          });
+          state.store = store;
+          return reply({ kind: 'dispatch', result });
         }
+        case 'CLEAR_CAPTURES':
+          state.captures = msg.scope === 'active_tab' ? state.captures.filter((entry) => entry.tabId !== 7) : [];
+          return reply({ kind: 'capturesCleared' });
+        case 'REPLAY_CAPTURE':
+          state.replayedId = msg.captureId;
+          return reply({ kind: 'captureReplayed' });
+        case 'GET_ENGINE_STATUS':
+          return reply({ kind: 'engineStatus', stats: { observed: 2, mocked: 1, rulesLoaded: 3, missedBeforeReady: 0 } });
+        case 'PROBE_DYNAMIC_SUPPORT':
+          return reply({ kind: 'dynamicSupport', result: { available: true } });
         case 'PING':
           state.pings++;
           return reply({ kind: 'pong' });
@@ -132,8 +142,7 @@ function fakeExtension({ port, token, origin = 'chrome-extension://abcdefghijklm
 
 function makeStore() {
   return {
-    schemaVersion: 2,
-    enabled: true,
+    ...createDefaultStore(),
     projects: [],
     groups: [],
     rules: [
@@ -146,8 +155,8 @@ function makeStore() {
         projectId: null,
         match: { urlMode: 'contains', url: '/api/goods/list', methods: ['GET'], hosts: [] },
         variants: [
-          { id: 'v1', name: '默认', response: { status: 200, bodyType: 'static', body: '{}' } },
-          { id: 'v2', name: '空数据', response: { status: 200, bodyType: 'static', body: '[]' } },
+          { id: 'v1', name: '默认', response: createResponseSpec({ body: '{}' }) },
+          { id: 'v2', name: '空数据', response: createResponseSpec({ body: '[]' }) },
         ],
         activeVariantId: 'v1',
         meta: { createdAt: 0, updatedAt: 0, source: 'manual', hitCount: 7, lastHitAt: 0 },
@@ -155,6 +164,7 @@ function makeStore() {
     ],
     shellTemplates: [{ id: 'shell-raw', name: '裸数据', builtin: true, template: '__DATA__' }],
     settings: {
+      ...createDefaultStore().settings,
       captureEnabled: true,
       captureMaxCount: 200,
       pageSize: 15,
@@ -255,6 +265,13 @@ async function main() {
     'toggle_mock',
     'update_mock',
     'add_variant',
+    'list_projects', 'create_project', 'update_project', 'set_active_project', 'delete_project',
+    'list_groups', 'create_group', 'update_group', 'toggle_group', 'reorder_group', 'delete_group',
+    'get_rule', 'update_rule', 'list_rule_conflicts', 'duplicate_rule', 'reorder_rule', 'toggle_rules',
+    'move_rules', 'delete_rules', 'delete_variant', 'reorder_variant',
+    'get_settings', 'update_settings', 'export_mock_config', 'import_mock_config',
+    'create_mock_from_request', 'clear_requests', 'replay_request', 'get_page_engine_status',
+    'probe_dynamic_support',
   ];
   const missing = expected.filter((n) => !names.includes(n));
   const extra = names.filter((n) => !expected.includes(n));
@@ -376,6 +393,13 @@ async function main() {
 
   const rules = await client.callTool({ name: 'list_rules', arguments: {} });
   check('list_rules 带出变体列表', JSON.parse(rules.content[0].text).rules[0].variants.length === 2);
+  const activeRequests = await client.callTool({
+    name: 'list_recent_requests',
+    arguments: { active_tab: true, only_mocked: true },
+  });
+  const activeJson = JSON.parse(activeRequests.content[0].text);
+  check('活动标签页请求列表可筛选已命中的请求', activeJson.page.id === 7 &&
+    activeJson.requests.length === 1 && activeJson.requests[0].id === 'c2');
 
   // ── 写侧：闭环的最后一步 ────────────────────────────
   const created = await client.callTool({
@@ -409,7 +433,6 @@ async function main() {
       url: '/api/order/detail',
       methods: ['GET'],
       hosts: ['shop.example.com'],
-      body: '{}',
       variants: [
         { name: '正常', body: '{"id":1}' },
         { name: '空数据', body: '{"list":[]}' },
@@ -477,6 +500,101 @@ async function main() {
   const bad = await client.callTool({ name: 'delete_mock', arguments: { id: 'nope' } });
   check('删不存在的规则给出明确错误', bad.isError === true);
 
+  const call = (name, args = {}) => client.callTool({ name, arguments: args });
+  async function jsonTool(name, args) {
+    const result = await call(name, args);
+    if (result.isError) throw new Error(`${name}: ${result.content[0].text}`);
+    return JSON.parse(result.content[0].text);
+  }
+
+  const { createdId: projectId } = await jsonTool('create_project', {
+    name: '回归测试', host_scope: { mode: 'include', patterns: ['mock.example.com'] },
+    default_shell_template_id: 'shell-raw',
+  });
+  await jsonTool('update_project', { id: projectId, name: '回归测试新名称' });
+  const projects = await jsonTool('list_projects');
+  check('项目可在创建时原子保存域名，随后修改名称',
+    projects.activeProjectId === projectId &&
+    projects.projects.find((item) => item.id === projectId)?.hostScope.patterns[0] === 'mock.example.com' &&
+    projects.projects.find((item) => item.id === projectId)?.name === '回归测试新名称');
+
+  const { createdId: groupId } = await jsonTool('create_group', { name: '待清理', project_id: projectId });
+  await jsonTool('update_group', { id: groupId, name: '待清理已改名', collapsed: true });
+  await jsonTool('reorder_group', { id: groupId, to_index: 0 });
+  const empty = await jsonTool('list_groups', { project_id: projectId, state: 'empty' });
+  check('空组可发现，返回排序、名称及折叠状态',
+    empty.groups[0]?.id === groupId && empty.groups[0]?.index === 0 &&
+    empty.groups[0]?.name === '待清理已改名' && empty.groups[0]?.collapsed);
+
+  const { createdId: ruleId } = await jsonTool('duplicate_rule', { id: 'rule-1' });
+  const { createdId: secondRuleId } = await jsonTool('duplicate_rule', { id: 'rule-1' });
+  await jsonTool('move_rules', { ids: [ruleId, secondRuleId], group_id: groupId });
+  await jsonTool('toggle_rules', { ids: [ruleId], enabled: false });
+  check('分组列表区分混合态', (await jsonTool('list_groups', { project_id: projectId, state: 'mixed' }))
+    .groups.some((group) => group.id === groupId && group.enabledRuleCount === 1));
+  const rejection = await call('delete_group', { id: groupId, cascade: 'cascade', only_disabled: true });
+  check('写入时拒绝删除还有启用规则的组', rejection.isError && rejection.content[0].text.includes('仍有启用'));
+  ext.legacy = true;
+  const legacy = await call('delete_group', { id: groupId, cascade: 'cascade', only_disabled: true });
+  ext.legacy = false;
+  check('旧扩展拒绝带保护条件的删除，不会降级为无保护删除', legacy.isError &&
+    legacy.content[0].text.includes('更新并重新加载') && ext.store.groups.some((group) => group.id === groupId));
+  await jsonTool('toggle_group', { id: groupId, enabled: false });
+  check('分组列表可以只找全停用组', (await jsonTool('list_groups', { project_id: projectId, state: 'disabled' }))
+    .groups[0]?.id === groupId);
+  await jsonTool('delete_group', { id: groupId, only_disabled: true });
+  const detached = await jsonTool('list_rules', { project_id: projectId, group_id: null, enabled: false });
+  check('默认删组保留两条规则和项目归属', detached.total === 2 && detached.rules.every((rule) => rule.groupId === null));
+
+  const { createdId: cascadeGroupId } = await jsonTool('create_group', { name: '级联组', project_id: projectId });
+  await jsonTool('move_rules', { ids: [secondRuleId], group_id: cascadeGroupId });
+  await jsonTool('delete_group', { id: cascadeGroupId, cascade: 'cascade', only_disabled: true });
+  check('显式级联删除组和对应规则', !ext.store.rules.some((rule) => rule.id === secondRuleId));
+
+  await jsonTool('update_rule', { id: ruleId, url: '/new-path', methods: ['POST'] });
+  const invalid = await call('update_rule', { id: ruleId, url: '[', url_mode: 'regex' });
+  const saved = await jsonTool('get_rule', { id: ruleId });
+  check('匹配字段部分更新并拒绝非法正则', invalid.isError &&
+    saved.match.url === '/new-path' && saved.match.urlMode === 'contains' && saved.match.methods[0] === 'POST');
+  await jsonTool('reorder_rule', { id: ruleId, to_index: 0 });
+  const active = saved.activeVariantId;
+  const next = saved.variants.find((variant) => variant.id !== active);
+  await jsonTool('reorder_variant', { rule_id: ruleId, variant_id: next.id, to_index: 0 });
+  await jsonTool('delete_variant', { rule_id: ruleId, variant_id: active });
+  const edited = await jsonTool('get_rule', { id: ruleId, variant_id: next.id });
+  check('重排规则并删除原生效变体后回落到第一个变体',
+    ext.store.rules[0]?.id === ruleId && edited.activeVariantId === next.id && edited.variants.length === 1);
+
+  const copied = await call('add_variant', { rule_id: ruleId, name: '复制后加延迟', delay_ms: 150, activate: false });
+  const copiedRule = await jsonTool('get_rule', { id: ruleId });
+  const copyVariant = copiedRule.variants.find((item) => item.name === '复制后加延迟');
+  check('不传 body 时基于当前变体复制并覆盖指定字段', !copied.isError &&
+    copiedRule.activeVariantId === next.id && copyVariant?.response.delayMs === 150 &&
+    copyVariant?.response.body === edited.variants[0].response.body);
+
+  await jsonTool('update_settings', { page_size: 25, capture_max_count: 120 });
+  check('设置工具可读写普通应用设置', (await jsonTool('get_settings')).pageSize === 25);
+  const snapshot = await jsonTool('export_mock_config');
+  check('导出不含配对信息和读取权限配置', !snapshot.settings && !JSON.stringify(snapshot).includes(TOKEN));
+  await jsonTool('delete_rules', { ids: [ruleId] });
+  await jsonTool('import_mock_config', { mode: 'replace', config: { ...snapshot, settings: { mcpToken: 'injected' } } });
+  check('替换导入恢复规则及未分组归属，保留当前配对设置与应用设置',
+    ext.store.settings.mcpToken === TOKEN && ext.store.settings.pageSize === 25 &&
+    ext.store.rules.find((rule) => rule.id === ruleId)?.groupId === null);
+  await jsonTool('set_active_project', { id: null });
+  await jsonTool('delete_project', { id: projectId });
+  check('删除项目默认解除规则归属', ext.store.rules.find((rule) => rule.id === ruleId)?.projectId === null);
+
+  const converted = await jsonTool('create_mock_from_request', { id: 'c1' });
+  check('从脱敏请求转换，可同时创建空数据和报错预设', converted.usedRedactedCapture &&
+    ext.store.rules.find((rule) => rule.id === converted.createdId)?.variants.length === 3);
+  await jsonTool('replay_request', { id: 'c1' });
+  check('重放只把请求 ID 转给扩展', ext.replayedId === 'c1');
+  check('可查询引擎状态及显式探测 CSP',
+    (await jsonTool('get_page_engine_status')).injected && (await jsonTool('probe_dynamic_support')).available);
+  await jsonTool('clear_requests');
+  check('默认只清空活动标签页记录', ext.captures.length === 1 && ext.captures[0].tabId === 99);
+
   // ═══════════════════════════════════════════════════
   // 多个 AI 工具共用一个扩展
   // ═══════════════════════════════════════════════════
@@ -512,6 +630,7 @@ async function main() {
     arguments: {
       name: '来自第二个客户端',
       url: '/api/from-peer',
+      auto_organize: false,
       methods: ['GET'],
       hosts: ['shop.example.com'],
       body: '{}',

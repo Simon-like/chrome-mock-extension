@@ -16,9 +16,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { captureToRuleDraft } from '@core/capture/toRule.js';
 import { createRuleDraft } from '@core/store/defaults.js';
-import type { CapturedRequest } from '@shared/messages.js';
-import { DEVTOOLS_PORT_NAME } from '@shared/messages.js';
+import { DEVTOOLS_PORT_NAME, type CapturedRequest, type SwBroadcast } from '@shared/messages.js';
 import { clearCaptures, fetchCaptures } from '@shared/rpc.js';
+import { buildReplayInit } from '@shared/replay.js';
 import type { Rule, RuleDraft } from '@core/types.js';
 import { useStore } from '@ui/useStore.js';
 import { Splitter, useResizable } from '@ui/Splitter.js';
@@ -59,9 +59,12 @@ export function PanelApp() {
     const port = chrome.runtime.connect({ name: DEVTOOLS_PORT_NAME });
     port.postMessage({ type: 'SUBSCRIBE', tabId: inspectedTabId });
 
-    port.onMessage.addListener((msg: { type?: string; entry?: CapturedRequest }) => {
-      if (msg?.type === 'CAPTURE_ADDED' && msg.entry) {
-        setEntries((prev) => [...prev, msg.entry!].slice(-300));
+    port.onMessage.addListener((msg: SwBroadcast) => {
+      if (msg.type === 'CAPTURE_ADDED') {
+        setEntries((prev) => [...prev, msg.entry].slice(-300));
+      } else if (msg.type === 'CAPTURES_CLEARED' && (msg.tabId === undefined || msg.tabId === inspectedTabId)) {
+        setEntries([]);
+        setSelected(null);
       }
     });
 
@@ -149,21 +152,12 @@ export function PanelApp() {
   };
 
   const replayRequest = async (entry: CapturedRequest): Promise<{ ok: boolean; message: string }> => {
-    const method = entry.method.toUpperCase();
-    const replay = entry.replay;
-    if (!replay && method !== 'GET' && method !== 'HEAD') {
-      return { ok: false, message: '旧记录没有请求体快照，请重新触发一次请求后再试' };
+    let init: RequestInit;
+    try {
+      init = buildReplayInit(entry);
+    } catch (error) {
+      return { ok: false, message: (error as Error).message };
     }
-    if (replay?.bodyUnavailable) {
-      return { ok: false, message: '该请求使用了 FormData、Blob 或流式请求体，暂不支持安全重放' };
-    }
-
-    const init: RequestInit = {
-      method,
-      headers: replay?.headers ?? {},
-      credentials: 'include',
-    };
-    if (method !== 'GET' && method !== 'HEAD' && replay?.body != null) init.body = replay.body;
     const expression = `void fetch(${JSON.stringify(entry.url)}, ${JSON.stringify(init)}).catch((error) => console.error('[Mock Studio] 重新发送失败', error)); 'queued'`;
 
     return new Promise((resolve) => {
@@ -221,10 +215,7 @@ export function PanelApp() {
               payload: { enabled: !(store?.enabled ?? true) },
             })
           }
-          onClear={async () => {
-            await clearCaptures();
-            setEntries([]);
-          }}
+          onClear={() => void clearCaptures()}
           onCreateVirtual={createVirtualEndpoint}
           onCreateRule={createBlankRule}
         />

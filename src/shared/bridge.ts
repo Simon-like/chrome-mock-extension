@@ -21,7 +21,7 @@
  */
 
 import type { Command, CommandResult } from '../core/command/types.js';
-import type { MockStore, ShellTemplate } from '../core/types.js';
+import type { BodyGenDiagnostics, MockStore, ShellTemplate } from '../core/types.js';
 
 /**
  * 协议版本。两端不一致时握手直接失败，比运行到一半字段对不上强。
@@ -101,10 +101,12 @@ export type BridgeRequest =
   /** 读整份 store。AI 要先知道现在有哪些规则、哪些外壳模板 */
   | { id: string; type: 'GET_STATE' }
   /**
-   * 所有写操作都走这一条 —— 因为扩展侧本来就只有 dispatch 一个入口（A3）。
+   * 规则与设置写入走 Command —— 因为扩展侧本来就只有 dispatch 一个入口（A3）。
    * 桥不需要为每个工具设计一条消息，MCP 工具直接翻译成 Command 即可。
    */
   | { id: string; type: 'DISPATCH'; command: Command }
+  /** 新参数先用单独的消息类型，避免旧扩展静默忽略这些参数。 */
+  | { id: string; type: 'DISPATCH_CONTROL'; command: Command }
   /** 读请求流。读侧的核心 */
   | {
       id: string;
@@ -119,6 +121,10 @@ export type BridgeRequest =
       activeTab?: boolean;
     }
   | { id: string; type: 'GET_CAPTURE_DETAIL'; captureId: string }
+  | { id: string; type: 'CLEAR_CAPTURES'; scope: 'active_tab' | 'all' }
+  | { id: string; type: 'REPLAY_CAPTURE'; captureId: string }
+  | { id: string; type: 'GET_ENGINE_STATUS' }
+  | { id: string; type: 'PROBE_DYNAMIC_SUPPORT' }
   /**
    * 心跳。**必须应答** —— 这是判断对端还活着的唯一可靠手段。
    *
@@ -147,6 +153,10 @@ export type BridgeData =
       page?: RedactedPage | null;
     }
   | { kind: 'captureDetail'; entry: RedactedCapture | null; readDisabled?: boolean }
+  | { kind: 'capturesCleared' }
+  | { kind: 'captureReplayed' }
+  | { kind: 'engineStatus'; stats: EngineStats | null }
+  | { kind: 'dynamicSupport'; result: DynamicProbeResult }
   | { kind: 'pong' }
   | { kind: 'shellTemplates'; templates: ShellTemplate[] };
 
@@ -155,6 +165,18 @@ export interface RedactedPage {
   id: number;
   title: string;
   url: string;
+}
+
+export interface EngineStats {
+  observed: number;
+  mocked: number;
+  rulesLoaded: number;
+  missedBeforeReady: number;
+}
+
+export interface DynamicProbeResult {
+  available: boolean;
+  reason?: string;
 }
 
 /**
@@ -175,6 +197,9 @@ export interface RedactedCapture {
   mocked: boolean;
   ruleId: string | null;
   ruleName: string | null;
+  variantId?: string | null;
+  variantName?: string | null;
+  bodyGen?: Pick<BodyGenDiagnostics, 'kind' | 'ok' | 'durationMs' | 'slow' | 'tripped'>;
   status: number | null;
   body: string | null;
   truncated: boolean;

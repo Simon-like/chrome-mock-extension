@@ -43,7 +43,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return true;
 
     case 'REQUEST_EVENT':
-      handleRequestEvent(msg.entry as CapturedRequest, sender.tab?.id);
+      handleRequestEvent(msg.entry as CapturedRequest, sender);
       return false;
 
     case 'GET_CAPTURES':
@@ -51,7 +51,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return true;
 
     case 'CLEAR_CAPTURES':
-      clearCaptures().then(() => sendResponse({ type: 'OK' }));
+      clearAndNotify().then(() => sendResponse({ type: 'OK' }));
       return true;
 
     case 'GET_BRIDGE_STATUS':
@@ -86,8 +86,14 @@ async function notifyStateChanged() {
   notifyUi({ type: 'STATE_CHANGED', store });
 }
 
-async function handleRequestEvent(entry: CapturedRequest, tabId: number | undefined) {
+async function clearAndNotify(tabId?: number) {
+  await clearCaptures(tabId);
+  notifyUi({ type: 'CAPTURES_CLEARED', tabId });
+}
+
+async function handleRequestEvent(entry: CapturedRequest, sender: chrome.runtime.MessageSender) {
   const store = await getState();
+  const tabId = sender.tab?.id;
 
   // 命中了规则就累加统计（这是诊断功能的数据来源，见 05 §2.3 决策四）
   if (entry.mocked && entry.ruleId) {
@@ -95,7 +101,7 @@ async function handleRequestEvent(entry: CapturedRequest, tabId: number | undefi
   }
 
   if (store.settings.captureEnabled || entry.mocked) {
-    await addCapture(entry, tabId, store.settings.captureMaxCount);
+    await addCapture(entry, tabId, store.settings.captureMaxCount, sender.documentId, sender.frameId);
     // 按 tabId 定向推送，避免多标签页调试时各面板互相串台
     notifyCapture(entry, tabId);
   }
@@ -184,7 +190,7 @@ async function updateBadge() {
 // MCP 桥
 // ═══════════════════════════════════════════════════════════
 
-initBridge({ getState, dispatch, afterDispatch });
+initBridge({ getState, dispatch, afterDispatch, clearCaptures: clearAndNotify });
 
 /**
  * SW 被回收后靠 alarm 唤醒重连。

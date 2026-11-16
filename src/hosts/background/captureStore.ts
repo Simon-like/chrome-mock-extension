@@ -17,6 +17,8 @@ export function addCapture(
   entry: CapturedRequest,
   tabId: number | undefined,
   max = DEFAULT_MAX,
+  documentId?: string,
+  frameId?: number,
 ): Promise<void> {
   const task = writeQueue.then(async () => {
     const stored = await chrome.storage.session.get(SESSION_KEY);
@@ -24,7 +26,7 @@ export function addCapture(
       ? stored[SESSION_KEY]
       : [];
 
-    list.push({ ...entry, tabId });
+    list.push({ ...entry, tabId, documentId, frameId });
 
     // 环形缓冲：超出容量时丢最旧的
     const trimmed = list.length > max ? list.slice(list.length - max) : list;
@@ -43,10 +45,17 @@ export async function getCaptures(tabId?: number): Promise<StoredCapture[]> {
   return tabId === undefined ? list : list.filter((e) => e.tabId === tabId);
 }
 
-export async function clearCaptures(): Promise<void> {
-  await chrome.storage.session.set({ [SESSION_KEY]: [] });
+export function clearCaptures(tabId?: number): Promise<void> {
+  const task = writeQueue.then(async () => {
+    const retained = tabId === undefined ? [] : (await getCaptures()).filter((entry) => entry.tabId !== tabId);
+    await chrome.storage.session.set({ [SESSION_KEY]: retained });
+  });
+  writeQueue = task.catch(() => undefined);
+  return task;
 }
 
 export interface StoredCapture extends CapturedRequest {
   tabId?: number;
+  documentId?: string;
+  frameId?: number;
 }

@@ -1,16 +1,9 @@
 /**
  * MCP 桥（扩展侧）—— 作为 WebSocket client 连本机的 MCP Server
  *
- * 协议定义见 `@shared/bridge`。这里只负责三件事：
- *   1. 连上去并握手（配对码）
- *   2. 把桥请求翻译成已有的 dispatch / 读 captures —— **不新增任何业务逻辑**
- *   3. 断了自动重连
- *
- * ── 为什么不新增业务逻辑（A3 在兑现）────────────────
- * 写侧只有一条 `DISPATCH`，因为扩展里本来就只有 `dispatch(command)` 一个入口。
- * MCP 的每个写工具在 Node 侧翻译成 Command 就行，桥这边不需要为每个工具开一条消息。
- * 当初 A3 那层间接的价值就是在这里兑现的 —— 如果规则改动散在各处 UI 事件里，
- * 这个文件就得把它们全重实现一遍。
+ * 协议定义见 `@shared/bridge`。扩展负责配对、重连、请求脱敏及页面操作。
+ * 规则与设置的修改走统一的 dispatch(command)，由后台复用持久化和广播。
+ * DISPATCH_CONTROL 承载旧扩展无法识别的新命令参数。
  *
  * ── Service Worker 生命周期 ─────────────────────────
  * SW 约 30 秒无事件就被杀。Chrome 116+ 起 **WebSocket 收发会重置这个计时器**，
@@ -28,9 +21,12 @@ import {
   type BridgeHello,
   type BridgeRequest,
   type BridgeResponse,
+  type RedactedCapture,
 } from '@shared/bridge.js';
-import { hostAllowed, redactCapture, redactUrl } from '@core/mcp/redact.js';
+import { hostAllowed, redactCapture, redactText, redactUrl } from '@core/mcp/redact.js';
 import type { Command } from '@core/command/types.js';
+import { probeTabDynamicSupport, readTabEngineStats } from '@shared/pageDiagnostics.js';
+import { buildReplayInit } from '@shared/replay.js';
 import { getCaptures } from './captureStore.js';
 
 /**
@@ -52,6 +48,7 @@ type Deps = {
   dispatch: (cmd: Command) => Promise<import('@core/command/types.js').CommandResult>;
   /** dispatch 成功后要做的副作用（更新徽章、下发快照、通知 UI），复用 SW 里那一套 */
   afterDispatch: () => Promise<void>;
+  clearCaptures: (tabId?: number) => Promise<void>;
 };
 
 let deps: Deps | null = null;
@@ -341,9 +338,15 @@ async function answer(req: BridgeRequest): Promise<BridgeResponse> {
       case 'PING':
         return ok(req.id, { kind: 'pong' });
 
-      case 'GET_STATE':
-        return ok(req.id, { kind: 'state', store: await deps.getState() });
+      case 'GET_STATE': {
+        const store = await deps.getState();
+        return ok(req.id, {
+          kind: 'state',
+          store: { ...store, settings: { ...store.settings, mcpToken: '' } },
+        });
+      }
 
+      case 'DISPATCH_CONTROL':
       case 'DISPATCH': {
         const result = await deps.dispatch(req.command);
         if (result.ok) await deps.afterDispatch();
@@ -382,6 +385,70 @@ async function answer(req: BridgeRequest): Promise<BridgeResponse> {
         return ok(req.id, { kind: 'captureDetail', entry: found });
       }
 
+      case 'CLEAR_CAPTURES': {
+        if (req.scope === 'active_tab') {
+          const tab = await getActiveTab();
+          if (tab?.id === undefined) throw new Error('没有活动标签页');
+          await deps.clearCaptures(tab.id);
+        } else if (req.scope === 'all') {
+          await deps.clearCaptures();
+        } else {
+          throw new Error('未知的清理范围');
+        }
+        return ok(req.id, { kind: 'capturesCleared' });
+      }
+
+      case 'REPLAY_CAPTURE': {
+        const { settings } = await deps.getState();
+        if (!settings.aiReadEnabled) throw new Error('请求读取已关闭');
+        const tab = await getActiveTab();
+        if (tab?.id === undefined) throw new Error('没有活动标签页');
+        const entry = (await getCaptures(tab.id)).find((item) => item.id === req.captureId);
+        if (!entry || !hostAllowed(hostOf(entry.url), settings.aiHostWhitelist)) {
+          throw new Error('当前活动标签页没有这条可见请求');
+        }
+        if (!entry.documentId || entry.frameId === undefined || !/^https?:\/\//i.test(entry.url)) {
+          throw new Error('请求缺少可重放的页面快照，请重新触发一次');
+        }
+        const init = buildReplayInit(entry);
+        try {
+          // documentIds 仍可能定位到往返缓存中的旧文档。先核对当前 frame 的文档 ID。
+          const [current] = await chrome.scripting.executeScript({
+            target: { tabId: tab.id, frameIds: [entry.frameId] },
+            world: 'MAIN',
+            func: () => document.visibilityState === 'visible',
+          });
+          if (!current?.result || current.documentId !== entry.documentId) throw new Error();
+
+          const [result] = await chrome.scripting.executeScript({
+            target: { tabId: tab.id, documentIds: [entry.documentId] },
+            world: 'MAIN',
+            func: (url: string, options: RequestInit) => {
+              if (document.visibilityState !== 'visible') return false;
+              void fetch(url, options).catch((error) => console.error('[Mock Studio] 重新发送失败', error));
+              return true;
+            },
+            args: [entry.url, init],
+          });
+          if (!result?.result) throw new Error();
+        } catch {
+          throw new Error('原始请求页面已离开或无法执行，请重新触发一次');
+        }
+        return ok(req.id, { kind: 'captureReplayed' });
+      }
+
+      case 'GET_ENGINE_STATUS':
+        return ok(req.id, { kind: 'engineStatus', stats: await readTabEngineStats(await getActiveTab()) });
+
+      case 'PROBE_DYNAMIC_SUPPORT': {
+        const probe = await probeTabDynamicSupport(await getActiveTab());
+        const result = {
+          available: probe.available === true,
+          reason: typeof probe.reason === 'string' ? redactText(probe.reason).slice(0, 300) : undefined,
+        };
+        return ok(req.id, { kind: 'dynamicSupport', result });
+      }
+
       default:
         return { id: (req as { id: string }).id, ok: false, error: '未知的请求类型' };
     }
@@ -411,17 +478,37 @@ async function readGate(): Promise<boolean> {
  * 脱敏放在扩展侧而不是 MCP 侧：万一 WS 端口被别的进程连上，
  * 它拿到的也已经是脱敏过的数据。防线要设在数据离开之前。
  */
-async function visibleCaptures(tabId?: number) {
+async function visibleCaptures(tabId?: number): Promise<RedactedCapture[]> {
   const { settings } = await deps!.getState();
   const all = await getCaptures(tabId);
   return all
     .filter((e) => hostAllowed(hostOf(e.url), settings.aiHostWhitelist))
-    .map((entry) => ({ ...redactCapture(entry), tabId: entry.tabId }));
+    .map((entry) => {
+      const { tabId, variantId, variantName, bodyGen } = entry;
+      return {
+        ...redactCapture(entry),
+        tabId,
+        variantId,
+        variantName,
+        ...(bodyGen ? { bodyGen: {
+          kind: bodyGen.kind,
+          ok: bodyGen.ok,
+          durationMs: bodyGen.durationMs,
+          slow: bodyGen.slow,
+          tripped: bodyGen.tripped,
+        } } : {}),
+      };
+    });
+}
+
+async function getActiveTab() {
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  return tab;
 }
 
 /** 只暴露当前页的最小上下文；页面 URL 和请求 URL 走同一套脱敏。 */
 async function getActivePage() {
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const tab = await getActiveTab();
   if (typeof tab?.id !== 'number') return null;
   return {
     id: tab.id,

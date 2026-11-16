@@ -10,6 +10,7 @@
 import { createResponseSpec, getActiveVariant, materializeRule } from '../store/defaults.js';
 import { migrate } from '../store/migrate.js';
 import { organizeLegacyRules } from '../store/organize.js';
+import { validateMatch } from '../store/validate.js';
 import type { Group, MockStore, Project, Rule, Variant } from '../types.js';
 import type { Command, CommandResult } from './types.js';
 
@@ -61,12 +62,19 @@ export function reduce(
       return { store: { ...store, rules }, result: { ok: true } };
     }
 
-    case 'UPDATE_RULE':
-      return patchRule(store, cmd.payload.id, ctx, (old) => ({
-        ...old,
-        ...cmd.payload.patch,
-        id: old.id,
-      }));
+    case 'UPDATE_RULE': {
+      const { id, patch, matchPatch } = cmd.payload;
+      const current = store.rules.find((rule) => rule.id === id);
+      if (!current) return notFound(store, id);
+      const next = { ...current, ...patch, id };
+      if (matchPatch) next.match = { ...next.match, ...matchPatch };
+      if (patch.name !== undefined && !patch.name.trim()) return fail(store, '规则名不能为空');
+      if (matchPatch || patch.match) {
+        const errors = validateMatch(next.match).filter((issue) => issue.level === 'error');
+        if (errors.length) return fail(store, errors.map((issue) => issue.message).join('；'));
+      }
+      return patchRule(store, id, ctx, () => next);
+    }
 
     case 'DELETE_RULE': {
       if (!store.rules.some((r) => r.id === cmd.payload.id)) return notFound(store, cmd.payload.id);
@@ -249,7 +257,10 @@ export function reduce(
         id: ctx.idFactory(),
         name: cmd.payload.name.trim() || `变体 ${rule.variants.length + 1}`,
         // 缺省复制当前变体 —— 多数时候用户是想「基于现在这份改一点」
-        response: cmd.payload.response ?? deepCopy(getActiveVariant(rule).response),
+        response: cmd.payload.response ?? {
+          ...deepCopy(getActiveVariant(rule).response),
+          ...cmd.payload.responsePatch,
+        },
       };
 
       const activate = cmd.payload.activate ?? true;
@@ -323,12 +334,14 @@ export function reduce(
     case 'CREATE_PROJECT': {
       const name = cmd.payload.name.trim();
       if (!name) return fail(store, '项目名不能为空');
+      const { hostScope, defaultShellTemplateId } = cmd.payload;
+      if (!hasShellTemplate(store, defaultShellTemplateId)) return fail(store, '响应外壳不存在');
       const project: Project = {
         id: ctx.idFactory(),
         name,
         // 默认不限域名 —— 建项目时不必先想清楚域名
-        hostScope: { mode: 'include', patterns: [] },
-        defaultShellTemplateId: null,
+        hostScope: hostScope ?? { mode: 'include', patterns: [] },
+        defaultShellTemplateId: defaultShellTemplateId ?? null,
       };
       return {
         store: {
@@ -343,6 +356,9 @@ export function reduce(
     case 'UPDATE_PROJECT': {
       const idx = store.projects.findIndex((p) => p.id === cmd.payload.id);
       if (idx < 0) return fail(store, '项目不存在');
+      if (!hasShellTemplate(store, cmd.payload.patch.defaultShellTemplateId)) {
+        return fail(store, '响应外壳不存在');
+      }
       const projects = [...store.projects];
       projects[idx] = { ...projects[idx]!, ...cmd.payload.patch, id: cmd.payload.id };
       return { store: { ...store, projects }, result: { ok: true } };
@@ -412,6 +428,11 @@ export function reduce(
     case 'UPDATE_GROUP': {
       const idx = store.groups.findIndex((g) => g.id === cmd.payload.id);
       if (idx < 0) return fail(store, '分组不存在');
+      const { projectId, defaultShellTemplateId } = cmd.payload.patch;
+      if (projectId && !store.projects.some((p) => p.id === projectId)) {
+        return fail(store, '目标项目不存在');
+      }
+      if (!hasShellTemplate(store, defaultShellTemplateId)) return fail(store, '响应外壳不存在');
       const groups = [...store.groups];
       const next = { ...groups[idx]!, ...cmd.payload.patch, id: cmd.payload.id };
       groups[idx] = next;
@@ -430,6 +451,9 @@ export function reduce(
     case 'DELETE_GROUP': {
       const gid = cmd.payload.id;
       if (!store.groups.some((g) => g.id === gid)) return fail(store, '分组不存在');
+      if (cmd.payload.onlyDisabled && store.rules.some((r) => r.groupId === gid && r.enabled)) {
+        return fail(store, '分组内仍有启用的规则');
+      }
       const groups = store.groups.filter((g) => g.id !== gid);
 
       if (cmd.payload.cascade === 'cascade') {
@@ -452,17 +476,22 @@ export function reduce(
     case 'TOGGLE_GROUP': {
       // 分组没有独立开关：这个命令是「批量启用/停用组内规则」。
       // 用户的心智模型就是这个 —— 点分组前的复选框，组内规则全开或全关。
-      const target = cmd.payload.id;
+      const { id: target, projectId, enabled } = cmd.payload;
       if (target !== null && !store.groups.some((g) => g.id === target)) {
         return fail(store, '分组不存在');
+      }
+      if (projectId && !store.projects.some((p) => p.id === projectId)) {
+        return fail(store, '目标项目不存在');
       }
       const now = ctx.now();
       return {
         store: {
           ...store,
           rules: store.rules.map((r) =>
-            r.groupId === target && r.enabled !== cmd.payload.enabled
-              ? { ...r, enabled: cmd.payload.enabled, meta: { ...r.meta, updatedAt: now } }
+            r.groupId === target &&
+            (projectId === undefined || r.projectId === projectId) &&
+            r.enabled !== enabled
+              ? { ...r, enabled, meta: { ...r.meta, updatedAt: now } }
               : r,
           ),
         },
@@ -493,22 +522,32 @@ export function reduce(
       const migrated = migrate(cmd.payload.raw, ctx.idFactory);
       const { reset, reason } = migrated;
       if (reset) return fail(store, `导入失败：${reason}`);
-      const incoming = organizeLegacyRules(migrated.store, ctx.idFactory).store;
+      const incoming = cmd.payload.preserveSettings
+        ? migrated.store
+        : organizeLegacyRules(migrated.store, ctx.idFactory).store;
 
       if (cmd.payload.mode === 'replace') {
-        return { store: incoming, result: { ok: true } };
+        return {
+          store: cmd.payload.preserveSettings ? { ...incoming, settings: store.settings } : incoming,
+          result: { ok: true },
+        };
       }
 
       // merge：按 id 去重，导入的覆盖同 id 的现有条目
       const rid = new Set(incoming.rules.map((r) => r.id));
       const gid = new Set(incoming.groups.map((g) => g.id));
       const pid = new Set(incoming.projects.map((p) => p.id));
+      const templates = new Map(store.shellTemplates.map((template) => [template.id, template]));
+      for (const template of incoming.shellTemplates) {
+        if (!templates.get(template.id)?.builtin) templates.set(template.id, template);
+      }
       return {
         store: {
           ...store,
           projects: [...store.projects.filter((p) => !pid.has(p.id)), ...incoming.projects],
           groups: [...store.groups.filter((g) => !gid.has(g.id)), ...incoming.groups],
           rules: [...store.rules.filter((r) => !rid.has(r.id)), ...incoming.rules],
+          shellTemplates: [...templates.values()],
         },
         result: { ok: true },
       };
@@ -535,6 +574,10 @@ export function reduce(
 }
 
 // ── 辅助 ─────────────────────────────────────────────────
+
+function hasShellTemplate(store: MockStore, id?: string | null): boolean {
+  return id == null || store.shellTemplates.some((template) => template.id === id);
+}
 
 /** 统一的「按 id 找规则并替换」，顺带刷新 updatedAt */
 function patchRule(
