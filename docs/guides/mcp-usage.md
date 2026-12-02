@@ -291,6 +291,7 @@ cd mcp-server && npm run build     # ① 重新编译
 | Codex CLI / IDE | ✅ | Codex 官方 CLI |
 | Kimi Code / Kimi CLI 旧版 | ✅ | 两代配置路径分开适配 |
 | DSH | ✅ | 原生 `cordis.patch.yml`，复杂配置转手动 |
+| Antigravity (AGY) | ✅ | 手动写入 `~/.gemini/config/mcp_config.json`（`mcpServers` 格式） |
 | Cursor · Cline · Continue · Windsurf | ✅ | Cursor / Windsurf 有专用目标，其余用手动 JSON |
 | 任何网页版 AI | ❌ 拉不起本地进程，也连不了你的 localhost | — |
 | 其他 IDE 插件 | 看它文档里有没有 `mcpServers` 这类配置 | 手动 JSON |

@@ -491,6 +491,38 @@ async function main() {
     },
   });
   check('无冲突时不啰嗦', !clean.content[0].text.includes('⚠️') && !clean.content[0].text.includes('💡'));
+  check('默认不按域名自动新建项目，仅自动建语义分组', ext.store.projects.length === 0 && ext.store.groups.length > 0);
+
+  const semanticGroup = await client.callTool({
+    name: 'create_mock',
+    arguments: {
+      name: '概览接口',
+      url: '/api/v2',
+      methods: ['GET'],
+      hosts: ['shop.example.com'],
+      group_name: '经营问数联调',
+      project_name: 'local.jdtest.net:5173',
+      body: '{}',
+    },
+  });
+  check('显式 group_name 优先作为分组名，且拒绝裸域名作为 project_name',
+    semanticGroup.content[0].text.includes('全局分组「经营问数联调」') && ext.store.projects.length === 0);
+
+  const semanticProject = await client.callTool({
+    name: 'create_mock',
+    arguments: {
+      name: '任务列表',
+      url: '/api/v2',
+      methods: ['POST'],
+      hosts: ['glink-test.jdtest.net'],
+      group_name: '定时任务',
+      project_name: '智联经营分析',
+      body: '{}',
+    },
+  });
+  check('强项目倾向传语义 project_name 时创建项目并归档分组',
+    semanticProject.content[0].text.includes('「智联经营分析 / 定时任务」') &&
+      ext.store.projects.some((p) => p.name === '智联经营分析' && p.hostScope.patterns.includes('glink-test.jdtest.net')));
 
   // ── 破坏性操作的提示 ────────────────────────────────
   // 前面用 kind:"virtual" 建过规则，关总开关会让它真的 404 —— 必须提醒

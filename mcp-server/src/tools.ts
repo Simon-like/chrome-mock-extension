@@ -35,12 +35,14 @@ import { captureToRuleDraft } from '../../src/core/capture/toRule.js';
 import { selectPageRules } from '../../src/core/store/pageRules.js';
 import { matchHostScope } from '../../src/core/engine/matcher.js';
 import {
-  deriveGroupName,
   findGroup,
   findProjectByHosts,
+  findProjectByName,
   hostFromPageUrl,
   normalizeHostPatterns,
-  projectNameFromHosts,
+  normalizeSemanticProjectName,
+  resolveAutoGroupName,
+  type AutoGroupNameSource,
 } from '../../src/core/store/organize.js';
 import { presentCaptureDetail } from '../../src/core/mcp/responseDetail.js';
 import type { ResponseSpec } from '../../src/core/types.js';
@@ -425,13 +427,27 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
         hosts: z
           .array(z.string())
           .optional()
-          .describe('限定域名。不填时默认从当前活动页面推断，并自动建立域名项目'),
+          .describe('限定域名。不填时不会自动建域名项目；建议填上以收窄匹配范围'),
         project_id: z.string().optional().describe('可选：明确放入已有项目；通常无需填写'),
+        project_name: z
+          .string()
+          .optional()
+          .describe(
+            '可选：仅当对话有明确、强烈的项目/系统归属倾向时填写简短语义项目名（建议 2–10 字，最多 14 字，禁止填域名或端口）。' +
+              '不填则默认不新建项目，直接归入全局分组（若已有匹配域名的项目会自动复用）',
+          ),
         group_id: z.string().optional().describe('可选：明确放入已有分组；通常无需填写'),
+        group_name: z
+          .string()
+          .optional()
+          .describe(
+            '推荐填写：根据当前对话上下文总结的简短语义分组名（建议 2–12 字，最多 16 字，如「经营问数」「商品列表」）。' +
+              '未填时自动按「页面标题 → 规则名前缀 → URL 业务路径 → 分组 01」链路降级生成，确保每条接口都有分组',
+          ),
         auto_organize: z
           .boolean()
           .optional()
-          .describe('默认 true：按活动页域名和接口业务路径自动创建/复用项目与分组'),
+          .describe('默认 true：按语义链路自动创建/复用分组（可无项目），仅在显式传 project_name 时新建语义项目'),
         kind: z.enum(['override', 'virtual']).optional().describe('默认 override'),
         ...variantShape,
         body: variantShape.body.optional().describe('单响应模式必填；使用 variants 时省略'),
@@ -453,9 +469,12 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
       const placement = await ensurePlacement({
         store: before,
         url: a.url,
+        ruleName: a.name,
         hosts: a.hosts,
         projectId: a.project_id,
+        projectName: a.project_name,
         groupId: a.group_id,
+        groupName: a.group_name,
         autoOrganize: a.auto_organize ?? true,
         bridge,
         dispatch,
@@ -499,7 +518,15 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
       id: z.string().min(1).describe('已采集的请求 ID'),
       name: z.string().trim().min(1).optional(),
       project_id: z.string().min(1).optional(),
+      project_name: z
+        .string()
+        .optional()
+        .describe('可选：仅当对话有强项目倾向时填写简短语义项目名（最多 14 字，禁止填域名），不填则不新建项目'),
       group_id: z.string().min(1).optional(),
+      group_name: z
+        .string()
+        .optional()
+        .describe('推荐填写：根据对话总结的简短语义分组名（最多 16 字）；未填时按页面标题 → 规则名前缀 → URL 路径 → 分组 01 降级'),
       with_presets: z.boolean().optional().describe('默认 true，创建空数据和报错变体'),
       body: z.string().optional().describe('可提供完整响应替换快照；原始采集被截断时必填'),
     },
@@ -522,8 +549,17 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
     if (errors.length) throw new Error(errors.map((issue) => issue.message).join('；'));
 
     const placement = await ensurePlacement({
-      store, url: draft.match.url, hosts: draft.match.hosts, projectId: a.project_id,
-      groupId: a.group_id, autoOrganize: true, bridge, dispatch,
+      store,
+      url: draft.match.url,
+      ruleName: draft.name,
+      hosts: draft.match.hosts,
+      projectId: a.project_id,
+      projectName: a.project_name,
+      groupId: a.group_id,
+      groupName: a.group_name,
+      autoOrganize: true,
+      bridge,
+      dispatch,
     });
     const result = await dispatch({
       type: 'CREATE_RULE',
@@ -532,6 +568,10 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
     return json({
       ...result,
       name: draft.name,
+      projectId: placement.projectId,
+      groupId: placement.groupId,
+      placement: placement.label,
+      groupSource: placement.groupSource ?? null,
       usedRedactedCapture: entry.redacted && a.body === undefined,
       warnings: [
         ...issues.map((issue) => issue.message),
@@ -862,9 +902,12 @@ function ruleBrief(r: Rule) {
 interface PlacementInput {
   store: MockStore;
   url: string;
+  ruleName?: string;
   hosts?: string[];
   projectId?: string;
+  projectName?: string;
   groupId?: string;
+  groupName?: string;
   autoOrganize: boolean;
   bridge: BridgeTransport;
   dispatch: (command: Command) => Promise<{ createdId?: string }>;
@@ -873,6 +916,7 @@ interface PlacementInput {
 async function ensurePlacement(input: PlacementInput): Promise<{
   projectId: string | null;
   groupId: string | null;
+  groupSource?: AutoGroupNameSource;
   label: string | null;
 }> {
   let store = input.store;
@@ -903,22 +947,70 @@ async function ensurePlacement(input: PlacementInput): Promise<{
   }
 
   let hosts = normalizeHostPatterns(input.hosts ?? []);
-  if (!projectId && hosts.length === 0) {
+  let pageTitle: string | null = null;
+  const needsPageContext = !input.groupName?.trim() || (!projectId && hosts.length === 0);
+  if (needsPageContext) {
     try {
       const context = (await input.bridge.request({
         type: 'GET_CAPTURES',
         activeTab: true,
         limit: 1,
       })) as Extract<BridgeData, { kind: 'captures' }>;
-      const host = hostFromPageUrl(context.page?.url);
-      if (host) hosts = [host];
+      pageTitle = context.page?.title ?? null;
+      if (hosts.length === 0) {
+        const host = hostFromPageUrl(context.page?.url);
+        if (host) hosts = [host];
+      }
     } catch {
-      // 读侧关闭或页面不可用时，降级到全局分组；创建规则本身仍然可用。
+      // 读侧关闭或页面不可用时，仍可走规则名 / URL 路径 / 保底组名，创建规则本身不受影响。
     }
   }
 
-  if (!projectId && hosts.length > 0) {
-    let project =
+  // 项目归属策略：
+  // 1) 显式 project_id：直接使用
+  // 2) 显式语义化 project_name（强项目倾向）：复用同名项目或新建语义项目（拒绝裸域名）
+  // 3) 未指定项目：若已有匹配当前域名的项目则复用；否则不自动创建域名项目，直接归入全局分组
+  if (!projectId && input.projectName) {
+    const semanticProjectName = normalizeSemanticProjectName(input.projectName);
+    if (semanticProjectName) {
+      let project = findProjectByName(store, semanticProjectName);
+      if (!project) {
+        const created = await input.dispatch({
+          type: 'CREATE_PROJECT',
+          payload: { name: semanticProjectName, activate: false },
+        });
+        if (!created.createdId) throw new Error('项目创建成功但没有返回 id');
+        const hostScope =
+          hosts.length > 0
+            ? { mode: 'include' as const, patterns: hosts }
+            : { mode: 'include' as const, patterns: [] };
+        if (hosts.length > 0) {
+          await input.dispatch({
+            type: 'UPDATE_PROJECT',
+            payload: {
+              id: created.createdId,
+              patch: { hostScope },
+            },
+          });
+        }
+        store = {
+          ...store,
+          projects: [
+            ...store.projects,
+            {
+              id: created.createdId,
+              name: semanticProjectName,
+              hostScope,
+              defaultShellTemplateId: null,
+            },
+          ],
+        };
+        project = store.projects.at(-1);
+      }
+      projectId = project?.id ?? null;
+    }
+  } else if (!projectId && hosts.length > 0) {
+    const existing =
       findProjectByHosts(store, hosts) ??
       store.projects.find(
         (item) =>
@@ -926,47 +1018,27 @@ async function ensurePlacement(input: PlacementInput): Promise<{
           item.hostScope.patterns.length > 0 &&
           hosts.every((host) => matchHostScope([], item.hostScope, host)),
       );
-    if (!project) {
-      const created = await input.dispatch({
-        type: 'CREATE_PROJECT',
-        payload: { name: projectNameFromHosts(hosts), activate: false },
-      });
-      if (!created.createdId) throw new Error('项目创建成功但没有返回 id');
-      await input.dispatch({
-        type: 'UPDATE_PROJECT',
-        payload: {
-          id: created.createdId,
-          patch: { hostScope: { mode: 'include', patterns: hosts } },
-        },
-      });
-      store = {
-        ...store,
-        projects: [
-          ...store.projects,
-          {
-            id: created.createdId,
-            name: projectNameFromHosts(hosts),
-            hostScope: { mode: 'include', patterns: hosts },
-            defaultShellTemplateId: null,
-          },
-        ],
-      };
-      project = store.projects.at(-1);
-    }
-    projectId = project?.id ?? null;
+    projectId = existing?.id ?? null;
   }
 
-  const groupName = deriveGroupName(input.url);
-  let group = findGroup(store, projectId, groupName);
+  // 分组归属策略（5 级语义降级链路，保证始终有分组）：
+  // L1 AI 对话总结 group_name → L2 页面 title → L3 规则名前缀 → L4 URL 业务路径 → L5 「分组 01」
+  const resolvedGroup = resolveAutoGroupName({
+    groupName: input.groupName,
+    pageTitle,
+    ruleName: input.ruleName,
+    url: input.url,
+  });
+  let group = findGroup(store, projectId, resolvedGroup.name);
   if (!group) {
     const created = await input.dispatch({
       type: 'CREATE_GROUP',
-      payload: { name: groupName, projectId },
+      payload: { name: resolvedGroup.name, projectId },
     });
     if (!created.createdId) throw new Error('分组创建成功但没有返回 id');
     group = {
       id: created.createdId,
-      name: groupName,
+      name: resolvedGroup.name,
       projectId,
       collapsed: false,
       defaultShellTemplateId: null,
@@ -977,6 +1049,7 @@ async function ensurePlacement(input: PlacementInput): Promise<{
   return {
     projectId,
     groupId: group.id,
+    groupSource: resolvedGroup.source,
     label: project ? `「${project.name} / ${group.name}」` : `全局分组「${group.name}」`,
   };
 }

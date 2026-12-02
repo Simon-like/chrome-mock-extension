@@ -30,7 +30,7 @@ import { registerTools } from './tools.js';
 import { registerPrompts } from './prompts.js';
 import { DEFAULT_BRIDGE_PORT } from '../../src/core/types.js';
 
-const VERSION = '1.0.0-beta';
+const VERSION = '1.0.1-beta';
 
 /** 日志一律 stderr —— stdout 是 MCP 协议专用的 */
 function log(...args: unknown[]): void {
@@ -96,7 +96,11 @@ async function main(): Promise<void> {
         '   只有必须看原始内容时才用 sample/full，并按 nextCursor 分段续读\n' +
         '3. create_mock / update_mock / add_variant —— 按上下文选择；接口本来不存在用 kind:"virtual"；\n' +
         '   要一批像真的数据用 body_type:"mockjs"；要随参数变用 "dynamic"\n' +
-        '   create_mock 默认按活动页域名创建/复用项目、按接口路径创建/复用分组，不要再留一堆未归档规则\n' +
+        '   【自动分组与项目归档】新建规则时**务必保证有分组、默认不乱建域名项目**：\n' +
+        '   - 优先根据当前对话语义传简短的 group_name（2–12 字，最多 16 字，如「经营问数」「商品列表」），同模块多条接口复用同一个 group_name；\n' +
+        '     未传时服务端按「页面 title → 规则名前缀 → URL 业务路径 → 分组 01」自动降级生成\n' +
+        '   - 默认**不要**新建项目（可无项目，直接放全局分组；若已有匹配域名的项目会自动复用）；\n' +
+        '     仅当对话中有强烈、明确的项目/系统归属倾向时，才传简短语义化的 project_name（2–10 字，最多 14 字，禁止填域名或端口）\n' +
         '4. **告诉用户刷新页面** —— 已经发出去的请求不会重来\n\n' +
         '【常见需求对应哪个工具】\n' +
         '  测空态/报错/超时 → create_mock 传多个 variants，或 add_variant，再 set_active_variant 切\n' +

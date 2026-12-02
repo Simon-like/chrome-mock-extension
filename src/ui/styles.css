@@ -1795,43 +1795,120 @@ button.danger-solid:hover:not(:disabled) {
 .bulkbar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-3) var(--space-4);
   margin: 0 22px 12px;
-  padding: 8px 12px;
-  border: 1px solid var(--accent-line);
+  padding: 9px 10px 9px 13px;
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius);
-  background: var(--accent-soft);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-sm);
   backdrop-filter: var(--blur);
   -webkit-backdrop-filter: var(--blur);
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
-.bulkbar b {
-  color: var(--accent);
+.bulkbar__selection {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  flex-shrink: 0;
+}
+.bulkbar__all {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  color: var(--fg);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+.bulkbar__all input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+}
+.bulkbar__count {
+  padding-left: 11px;
+  border-left: 1px solid var(--border-strong);
+  color: var(--fg);
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-/* 一条都没选时，操作条里全是禁用按钮，用提示把注意力引回列表 */
+.bulkbar__count b {
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 650;
+}
+.bulkbar__count span {
+  color: var(--faint);
+}
 .bulkbar__hint {
-  font-size: 11px;
   color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.bulkbar__actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.bulkbar__actions select {
+  width: auto;
+  min-width: 126px;
+  padding: 5px 26px 5px 9px;
+}
+.bulkbar__actions button {
+  background: var(--surface);
+  box-shadow: none;
+}
+.bulkbar__actions button.ghost {
+  background: transparent;
+}
+.bulkbar__actions .bulkbar__delete {
+  border-color: transparent;
+  background: var(--bad-soft);
+  color: var(--bad);
+  font-weight: 500;
+}
+.bulkbar__actions .bulkbar__delete:hover:not(:disabled) {
+  border-color: var(--bad);
+  background: var(--bad-soft);
+}
+.bulkbar__divider {
+  width: 1px;
+  height: 18px;
+  margin: 0 2px;
+  background: var(--border-strong);
 }
 
 /* 选择态下选中的规则行 */
 .rule-item--checked {
+  border-color: var(--accent-line) !important;
   background: var(--accent-soft) !important;
   box-shadow: inset 2px 0 0 var(--accent);
+}
+.rule-item--pickable:hover {
+  border-color: var(--accent-line);
 }
 /* 复选框和它替代的把手占同样宽度，切换选择态时整行不会横向跳动 */
 .rule-item__pick,
 .rule-item__grip {
-  width: 13px;
+  width: 14px;
   text-align: center;
 }
 .rule-item__pick {
+  height: 14px;
   margin: 0;
   pointer-events: none; /* 点击统一由整行的 onClick 处理，避免 shift 范围选择走两条路径 */
 }
 .group__pick {
-  margin: 0;
+  width: 14px;
+  height: 14px;
+  margin: 0 1px;
 }
 /* 选择态下整行都是点选热区，光标要跟上 */
 .rule-item--pickable {
@@ -1839,6 +1916,77 @@ button.danger-solid:hover:not(:disabled) {
 }
 .rule-item--pickable * {
   user-select: none;
+}
+
+/* 批量删除确认：让用户在点下红色按钮前再核对一次对象与数量 */
+.bulk-delete {
+  overflow: hidden;
+}
+.bulk-delete__head {
+  justify-content: flex-start;
+  gap: 11px;
+  padding: 16px 18px;
+}
+.bulk-delete__icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+.bulk-delete__head > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.bulk-delete__head strong {
+  color: var(--fg);
+  font-size: 14px;
+  font-weight: 650;
+}
+.bulk-delete__head span:not(.bulk-delete__icon) {
+  color: var(--muted);
+  font-size: 11px;
+}
+.bulk-delete .modal__body {
+  padding: 14px 18px 18px;
+}
+.bulk-delete__intro {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.bulk-delete__list {
+  max-height: 190px;
+  overflow-y: auto;
+  padding: 6px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+.bulk-delete__rule {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 0;
+  color: var(--fg);
+  font-size: 12px;
+}
+.bulk-delete__dot {
+  width: 4px;
+  height: 4px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.bulk-delete__more {
+  padding: 5px 0 4px 12px;
+  color: var(--faint);
+  font-size: 11px;
 }
 
 /* ── 拖拽中的规则 ──────────────────────────────────── */

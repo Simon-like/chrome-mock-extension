@@ -40,7 +40,7 @@
 | --- | --- | --- |
 | 全局与页面 | `get_status`、`set_global_enabled`、`get_page_context` | 页面上下文对应最后聚焦窗口的活动标签页，附近期请求与站点匹配规则摘要 |
 | 采集详情 | `list_recent_requests`、`get_request_detail` | 列表默认跨标签页，可用 `active_tab` 限定活动页，并按 URL 或 Mock 状态过滤；详情 `schema` 提供结构，`sample` 和 `full` 支持续读，每次最多 64 KiB；含请求时命中的变体和可用诊断 |
-| 从请求生成规则 | `create_mock_from_request` | `id` 为请求 ID，默认带空数据和报错预设。使用脱敏响应，截断时须提供完整 `body` |
+| 从请求生成规则 | `create_mock_from_request` | `id` 为请求 ID，默认带空数据和报错预设。支持 `group_name` / `project_name` 语义自动归档。使用脱敏响应，截断时须提供完整 `body` |
 | 处理请求记录 | `replay_request`、`clear_requests` | 重放按 `id` 在活动标签页原始可见文档发起；清理默认 `active_tab`，`all` 清空全部标签页 |
 | 引擎诊断 | `get_page_engine_status`、`probe_dynamic_support` | 查看引擎注入和命中统计；CSP 探测只在用户明确要求时调用 |
 | 查找项目 | `list_projects`、`set_active_project` | 项目列表返回 ID、规则/分组数及当前选择；传 `id: null` 打开未归档视图 |
@@ -48,7 +48,7 @@
 | 查找分组 | `list_groups` | `project_id: null` 只查全局分组，省略查所有项目；可按 `state` 筛选 |
 | 编辑分组 | `create_group`、`update_group`、`toggle_group`、`reorder_group`、`delete_group` | 整组启停作用于组内规则。未分组使用 `id: null`，可用 `project_id` 限定范围。删除默认 `detach` 保留规则，显式 `cascade` 同删规则；`only_disabled: true` 在写入时确认组内没有启用规则 |
 | 查找规则 | `list_rules`、`get_rule`、`list_rule_conflicts` | 列表按 `project_id`、`group_id`、`enabled`、`url_filter` 筛选；详情可只取一个 `variant_id`；冲突工具返回可能的匹配遮蔽 |
-| 新建及编辑规则 | `create_mock`、`update_rule` | 创建可传 `body` 或非空 `variants`；编辑现有规则的名称、类型与匹配字段 |
+| 新建及编辑规则 | `create_mock`、`update_rule` | 创建可传 `body` 或非空 `variants`；自动分组按「`group_name` → 页面标题 → 规则名前缀 → URL 业务路径 → `分组 01`」5 级语义降级（上限 16 字），默认不自动建域名项目，仅显式传语义 `project_name`（上限 14 字，拒绝裸域名）时创建项目；编辑现有规则的名称、类型与匹配字段 |
 | 规则启停与优先级 | `toggle_mock`、`toggle_rules`、`reorder_rule`、`duplicate_rule` | 排序采用规则列表中的全局零基 `index`，索引越小越先匹配。复制会生成新规则和变体 ID |
 | 归档与删除规则 | `move_rules`、`delete_mock`、`delete_rules` | 批量操作传规则 `ids`；指定具体分组时项目跟随分组，只指定项目会移到该项目的未分组 |
 | 变体 | `add_variant`、`update_mock`、`set_active_variant`、`reorder_variant`、`delete_variant` | 添加时省略 `body` 可复制当前变体并覆盖指定字段；排序从零开始；删除生效变体后回落到剩余的第一个，至少保留一个变体 |

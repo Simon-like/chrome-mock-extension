@@ -8,7 +8,7 @@ Mock Studio 是一个 Chrome 扩展。你可以从浏览器里的一条真实请
 
 需要 Chrome 116 或更新版本。
 
-1. 下载并解压 [Mock Studio 1.0.0-beta 安装包](https://github.com/Simon-like/chrome-mock-extension/releases/download/v1.0.0-beta/mock-studio-extension-v1.0.0-beta.zip)。
+1. 下载并解压 [Mock Studio 1.0.1-beta 安装包](https://github.com/Simon-like/chrome-mock-extension/releases/download/v1.0.1-beta/mock-studio-extension-v1.0.1-beta.zip)。
 2. 在 Chrome 地址栏打开 `chrome://extensions`，开启右上角的 **开发者模式**。
 3. 点 **加载已解压的扩展程序**，选择包含 `manifest.json` 的目录。
 4. 首次安装会打开规则管理页，顶部有上手提示。开始调试前，先刷新目标网页。
@@ -25,6 +25,6 @@ Mock Studio 是一个 Chrome 扩展。你可以从浏览器里的一条真实请
 
 在规则管理页打开 **MCP**，启用后按面板提示连接你的 AI 客户端。接好后，可以直接说「把当前页面的商品列表改成空数据，帮我测一下空状态」。
 
-如果要使用与扩展同版本的 MCP 服务，可以从 [Beta 发布页](https://github.com/Simon-like/chrome-mock-extension/releases/tag/v1.0.0-beta) 下载单文件，按同页的 `INSTALL.md` 接入。客户端配置、使用示例和排错见 [MCP 使用指南](./docs/guides/mcp-usage.md)。
+如果要使用与扩展同版本的 MCP 服务，可以从 [Beta 发布页](https://github.com/Simon-like/chrome-mock-extension/releases/tag/v1.0.1-beta) 下载单文件，按同页的 `INSTALL.md` 接入。客户端配置、使用示例和排错见 [MCP 使用指南](./docs/guides/mcp-usage.md)。
 
 [全部版本](../../releases) · [从源码构建](./docs/guides/development-workflow.md) · [Mock 模板语法](./docs/reference/mock-template-syntax.md) · [项目文档](./docs/README.md)

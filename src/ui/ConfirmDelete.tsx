@@ -112,3 +112,81 @@ export function ConfirmDelete({
     </>
   );
 }
+
+
+interface ConfirmRulesDeleteProps {
+  /** 只传当前确认范围内仍存在的规则，避免弹窗数量与实际删除数量不一致 */
+  rules: Array<{ id: string; name: string }>;
+  onConfirm: () => Promise<void>;
+  onCancel: () => void;
+}
+
+/** 批量删除规则专用确认框：不复用容器删除的「保留内容」策略。 */
+export function ConfirmRulesDelete({ rules, onConfirm, onCancel }: ConfirmRulesDeleteProps) {
+  const [pending, setPending] = useState(false);
+  const preview = rules.slice(0, 5);
+  const rest = rules.length - preview.length;
+
+  const confirm = async () => {
+    if (pending) return;
+    setPending(true);
+    try {
+      await onConfirm();
+    } finally {
+      setPending(false);
+    }
+  };
+
+  return (
+    <>
+      <div className="modal__backdrop" onClick={() => !pending && onCancel()} />
+      <div
+        className="modal modal--sm bulk-delete"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="bulk-delete-title"
+        onKeyDown={(e) => {
+          if (e.key === 'Escape' && !pending) onCancel();
+        }}
+      >
+        <div className="modal__head bulk-delete__head">
+          <span className="bulk-delete__icon" aria-hidden>
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+              <path
+                d="M7.5 3.5h5M4 5.5h12m-9 0 .6 10h4.8l.6-10M8.5 8v5m3-5v5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </span>
+          <div>
+            <strong id="bulk-delete-title">删除已选规则</strong>
+            <span>共 {rules.length} 条，删除后不可恢复</span>
+          </div>
+        </div>
+
+        <div className="modal__body">
+          <p className="bulk-delete__intro">将永久删除以下规则及其全部变体：</p>
+          <div className="bulk-delete__list">
+            {preview.map((rule) => (
+              <div className="bulk-delete__rule" key={rule.id}>
+                <span className="bulk-delete__dot" aria-hidden />
+                <span className="truncate" title={rule.name}>{rule.name}</span>
+              </div>
+            ))}
+            {rest > 0 && <div className="bulk-delete__more">另有 {rest} 条已选规则</div>}
+          </div>
+        </div>
+
+        <div className="modal__foot">
+          <button autoFocus disabled={pending} onClick={onCancel}>取消</button>
+          <button className="danger-solid" disabled={pending || rules.length === 0} onClick={() => void confirm()}>
+            {pending ? '正在删除…' : `删除 ${rules.length} 条规则`}
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}

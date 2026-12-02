@@ -26,7 +26,7 @@ import { Switch } from '@ui/Switch.js';
 import { RuleEditor } from './RuleEditor.js';
 import { GroupSection } from './GroupSection.js';
 import { GearIcon, ProjectSidebar } from './ProjectSidebar.js';
-import { ConfirmDelete, type DeleteMode } from '@ui/ConfirmDelete.js';
+import { ConfirmDelete, ConfirmRulesDelete, type DeleteMode } from '@ui/ConfirmDelete.js';
 import { ProjectSettings } from './ProjectSettings.js';
 import { McpSettings } from './McpSettings.js';
 import { AppSettings } from './AppSettings.js';
@@ -143,7 +143,11 @@ export function Options() {
   };
 
   const inSelectMode = selection !== null;
-  const selectedIds = selection ? [...selection] : [];
+  // 批量操作只作用于当前列表里看得见的选中项。搜索或切换项目后，
+  // 旧选中状态不能悄悄混进删除命令，否则会删掉用户当前看不到的规则。
+  const selectedIds = selection ? searched.filter((r) => selection.has(r.id)).map((r) => r.id) : [];
+  const allVisibleSelected = searched.length > 0 && selectedIds.length === searched.length;
+  const someVisibleSelected = selectedIds.length > 0 && !allVisibleSelected;
 
   const selectMany = (ids: string[], on: boolean) =>
     setSelection((cur) => {
@@ -361,6 +365,7 @@ export function Options() {
         onSelect={(id) => {
           void run({ type: 'SET_ACTIVE_PROJECT', payload: { id } });
           setEditing(null);
+          exitSelect();
         }}
         onCreate={async () => {
           const res = await run({ type: 'CREATE_PROJECT', payload: { name: '新项目' } });
@@ -460,11 +465,11 @@ export function Options() {
             disabled={scopedRules.length === 0}
             title={
               inSelectMode
-                ? '退出选择（Esc）'
-                : '选中多条规则后可一次启停、移动或删除。也可在规则行上 Cmd/Ctrl+点击直接进入'
+                ? '退出批量操作（Esc）'
+                : '勾选多条规则后可一次启停、移动或删除。也可在规则行上 Cmd/Ctrl+点击直接进入'
             }
           >
-            {inSelectMode ? '完成选择' : '选择'}
+            {inSelectMode ? '完成选择' : '批量操作'}
           </button>
           <span className="grow" />
           <button className="ghost" onClick={() => setAppSettingsOpen(true)} title="主题、请求采集与 MCP">
@@ -488,83 +493,102 @@ export function Options() {
           </div>
         )}
 
-        {/* 选择操作条。选中数为 0 时也显示，否则用户会以为「选择」没生效。
-            0 条时不给禁用按钮的海洋看，只留一行提示 —— 见下方 selectedIds.length === 0 分支 */}
+        {/* 选择操作条。选中数为 0 时也显示，让入口有明确反馈。 */}
         {inSelectMode && (
           <div className="bulkbar">
-            <label className="row" style={{ gap: 6, margin: 0, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={selectedIds.length > 0 && selectedIds.length === searched.length}
-                ref={(el) => {
-                  if (el)
-                    el.indeterminate =
-                      selectedIds.length > 0 && selectedIds.length < searched.length;
-                }}
-                onChange={(e) => selectMany(searched.map((r) => r.id), e.target.checked)}
-              />
-              <span style={{ fontSize: 12 }}>
-                已选 <b>{selectedIds.length}</b> / {searched.length} 条
+            <div className="bulkbar__selection">
+              <label className="bulkbar__all">
+                <input
+                  type="checkbox"
+                  checked={allVisibleSelected}
+                  disabled={searched.length === 0}
+                  ref={(el) => {
+                    if (el) el.indeterminate = someVisibleSelected;
+                  }}
+                  onChange={(e) => selectMany(searched.map((r) => r.id), e.target.checked)}
+                  title={keyword ? '全选当前搜索结果' : '全选当前列表'}
+                />
+                <span>全选</span>
+              </label>
+              <span className="bulkbar__count">
+                已选 <b>{selectedIds.length}</b> <span>/ {searched.length} 条</span>
               </span>
-            </label>
+            </div>
 
             {selectedIds.length === 0 && (
               <span className="bulkbar__hint">
-                勾选左侧复选框选中规则 · Shift 点击可选一段 · Esc 退出
+                点击规则行进行选择 · Shift 点击可选一段 · Esc 退出
               </span>
             )}
 
             <span className="grow" />
 
-            <select
-              value=""
-              disabled={selectedIds.length === 0}
-              onChange={(e) => {
-                const v = e.target.value;
-                if (!v) return;
-                void run({
-                  type: 'MOVE_RULES',
-                  payload: { ids: selectedIds, groupId: v === '__none__' ? null : v },
-                }).then((res) => {
-                  if (res.ok) {
-                    flash(`已移动 ${selectedIds.length} 条规则`);
-                    setSelection(new Set());
-                  }
-                });
-              }}
-              style={{ width: 'auto', minWidth: 120 }}
-            >
-              <option value="">移动到分组…</option>
-              <option value="__none__">未分组</option>
-              {groupsInScope.map((g) => (
-                <option key={g.id} value={g.id}>{g.name}</option>
-              ))}
-            </select>
+            <div className="bulkbar__actions">
+              <select
+                value=""
+                aria-label="移动选中规则到分组"
+                disabled={selectedIds.length === 0}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (!v) return;
+                  void run({
+                    type: 'MOVE_RULES',
+                    payload: { ids: selectedIds, groupId: v === '__none__' ? null : v },
+                  }).then((res) => {
+                    if (res.ok) {
+                      flash(`已移动 ${selectedIds.length} 条规则`);
+                      setSelection(new Set());
+                    } else {
+                      flash(res.error ?? '移动失败', true);
+                    }
+                  });
+                }}
+              >
+                <option value="">移动到分组…</option>
+                <option value="__none__">未分组</option>
+                {groupsInScope.map((g) => (
+                  <option key={g.id} value={g.id}>{g.name}</option>
+                ))}
+              </select>
 
-            <button
-              disabled={selectedIds.length === 0}
-              onClick={() =>
-                void run({ type: 'TOGGLE_RULES', payload: { ids: selectedIds, enabled: true } })
-              }
-            >
-              启用
-            </button>
-            <button
-              disabled={selectedIds.length === 0}
-              onClick={() =>
-                void run({ type: 'TOGGLE_RULES', payload: { ids: selectedIds, enabled: false } })
-              }
-            >
-              停用
-            </button>
-            <button
-              className="danger"
-              disabled={selectedIds.length === 0}
-              onClick={() => setDeleting({ kind: 'rules', ids: selectedIds })}
-            >
-              删除
-            </button>
-            <button className="ghost" onClick={exitSelect}>完成</button>
+              <button
+                disabled={selectedIds.length === 0}
+                onClick={() =>
+                  void run({ type: 'TOGGLE_RULES', payload: { ids: selectedIds, enabled: true } })
+                    .then((res) => {
+                      flash(
+                        res.ok ? `已启用 ${selectedIds.length} 条规则` : (res.error ?? '启用失败'),
+                        !res.ok,
+                      );
+                    })
+                }
+              >
+                启用
+              </button>
+              <button
+                disabled={selectedIds.length === 0}
+                onClick={() =>
+                  void run({ type: 'TOGGLE_RULES', payload: { ids: selectedIds, enabled: false } })
+                    .then((res) => {
+                      flash(
+                        res.ok ? `已停用 ${selectedIds.length} 条规则` : (res.error ?? '停用失败'),
+                        !res.ok,
+                      );
+                    })
+                }
+              >
+                停用
+              </button>
+              <span className="bulkbar__divider" />
+              <button
+                className="danger bulkbar__delete"
+                disabled={selectedIds.length === 0}
+                onClick={() => setDeleting({ kind: 'rules', ids: selectedIds })}
+              >
+                删除所选{selectedIds.length > 0 ? `（${selectedIds.length}）` : ''}
+              </button>
+              <button className="ghost" onClick={exitSelect}>完成</button>
+            </div>
           </div>
         )}
 
@@ -674,25 +698,21 @@ export function Options() {
       {deleting?.kind === 'rules' &&
         (() => {
           const ids = deleting.ids;
+          const idSet = new Set(ids);
+          const targets = store.rules.filter((r) => idSet.has(r.id));
           return (
-            <ConfirmDelete
-              title="删除规则"
-              name={
-                ids.length === 1
-                  ? (store.rules.find((r) => r.id === ids[0])?.name ?? '规则')
-                  : `${ids.length} 条规则`
-              }
-              ruleCount={0}
-              detachLabel=""
-              onConfirm={() => {
-                void run({ type: 'DELETE_RULES', payload: { ids } }).then((res) => {
-                  if (res.ok) {
-                    flash(`已删除 ${ids.length} 条规则`);
-                    setSelection(new Set());
-                    if (editing?.mode === 'edit' && ids.includes(editing.ruleId)) setEditing(null);
-                  }
-                });
+            <ConfirmRulesDelete
+              rules={targets}
+              onConfirm={async () => {
+                const res = await run({ type: 'DELETE_RULES', payload: { ids } });
+                if (!res.ok) {
+                  flash(res.error ?? '删除失败', true);
+                  return;
+                }
+                flash(`已删除 ${targets.length} 条规则`);
                 setDeleting(null);
+                exitSelect();
+                if (editing?.mode === 'edit' && ids.includes(editing.ruleId)) setEditing(null);
               }}
               onCancel={() => setDeleting(null)}
             />
