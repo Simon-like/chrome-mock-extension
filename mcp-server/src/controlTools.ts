@@ -295,7 +295,10 @@ export function registerRuleControlTools(server: McpServer, { getState, dispatch
 }
 
 function ruleConflicts(store: MockStore) {
-  return [...findShadowedRules(store.rules)].map(([ruleId, shadowedById]) => ({ ruleId, shadowedById }));
+  return [...findShadowedRules(store.rules, store.projects)].map(([ruleId, shadowedById]) => ({
+    ruleId,
+    shadowedById,
+  }));
 }
 
 export function registerSettingsTools(server: McpServer, { getState, dispatch, guard }: ControlContext) {

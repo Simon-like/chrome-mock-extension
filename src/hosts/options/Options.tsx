@@ -82,7 +82,7 @@ export function Options() {
   });
 
   const shadowed = useMemo(
-    () => (store ? findShadowedRules(store.rules) : new Map<string, string>()),
+    () => (store ? findShadowedRules(store.rules, store.projects) : new Map<string, string>()),
     [store],
   );
 

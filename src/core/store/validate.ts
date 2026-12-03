@@ -10,7 +10,8 @@
  * 阻止保存太粗暴，提示 + 运行时耗时预算（matcher.ts）是更稳的组合。
  */
 
-import type { MatchCondition, ResponseSpec, Rule, RuleDraft } from '../types.js';
+import { matchHostPattern } from '../engine/matcher.js';
+import type { MatchCondition, Project, ResponseSpec, Rule, RuleDraft } from '../types.js';
 
 export interface ValidationIssue {
   level: 'error' | 'warning';
@@ -195,16 +196,63 @@ export function hasRedosRisk(pattern: string): boolean {
   return /\([^)]*[+*][^)]*\)\s*[+*]/.test(pattern);
 }
 
-/** 找出被前面规则遮蔽的规则（先到先得策略的唯一坑，UI 要提示） */
-export function findShadowedRules(rules: Rule[]): Map<string, string> {
+/**
+ * 规则生效后的域名作用域（与 engine/matcher.ts 的 matchHostScope 保持一致）：
+ * - 规则自身 hosts 非空时覆盖所属项目设置
+ * - 否则继承所属项目的 hostScope
+ * - 均为空时表示不限域名（all）
+ */
+export type EffectiveHostScope =
+  | { kind: 'all' }
+  | { kind: 'none' }
+  | { kind: 'include'; patterns: string[] }
+  | { kind: 'exclude'; patterns: string[] };
+
+export function getEffectiveHostScope(
+  ruleHosts: string[],
+  project?: Project,
+): EffectiveHostScope {
+  const own = normalizeHostPatterns(ruleHosts);
+  if (own.length > 0) {
+    return own.includes('*') ? { kind: 'all' } : { kind: 'include', patterns: own };
+  }
+  const projPatterns = normalizeHostPatterns(project?.hostScope.patterns ?? []);
+  if (!project || projPatterns.length === 0) return { kind: 'all' };
+  if (project.hostScope.mode === 'exclude') {
+    return projPatterns.includes('*') ? { kind: 'none' } : { kind: 'exclude', patterns: projPatterns };
+  }
+  return projPatterns.includes('*') ? { kind: 'all' } : { kind: 'include', patterns: projPatterns };
+}
+
+/** 两个生效域名作用域是否存在可能同时命中的公共域名 */
+export function hostScopesCanOverlap(a: EffectiveHostScope, b: EffectiveHostScope): boolean {
+  if (a.kind === 'none' || b.kind === 'none') return false;
+  if (a.kind === 'all' || b.kind === 'all') return true;
+  if (a.kind === 'exclude' && b.kind === 'exclude') return true;
+  if (a.kind === 'include' && b.kind === 'include') {
+    return a.patterns.some((pa) => b.patterns.some((pb) => hostPatternsCanOverlap(pa, pb)));
+  }
+  const inc = a.kind === 'include' ? a : (b as Extract<EffectiveHostScope, { kind: 'include' }>);
+  const exc = a.kind === 'exclude' ? a : (b as Extract<EffectiveHostScope, { kind: 'exclude' }>);
+  return !isHostScopeSubsumedBy(inc, { kind: 'include', patterns: exc.patterns });
+}
+
+/** 找出被前面规则遮蔽的规则（先到先得策略的唯一坑，UI 与 MCP 均用来提示） */
+export function findShadowedRules(rules: Rule[], projects: Project[] = []): Map<string, string> {
+  const projectMap = new Map(projects.map((p) => [p.id, p]));
   const shadowed = new Map<string, string>();
   for (let i = 0; i < rules.length; i++) {
     const later = rules[i];
     if (!later || !later.enabled) continue;
+    const laterScope = getEffectiveHostScope(later.match.hosts, projectMap.get(later.projectId ?? ''));
     for (let j = 0; j < i; j++) {
       const earlier = rules[j];
       if (!earlier || !earlier.enabled) continue;
-      if (isSubsumedBy(later, earlier)) {
+      const earlierScope = getEffectiveHostScope(
+        earlier.match.hosts,
+        projectMap.get(earlier.projectId ?? ''),
+      );
+      if (isSubsumedBy(later, earlier, laterScope, earlierScope)) {
         shadowed.set(later.id, earlier.id);
         break;
       }
@@ -215,15 +263,96 @@ export function findShadowedRules(rules: Rule[]): Map<string, string> {
 
 /**
  * later 是否被 earlier 完全遮蔽。
- * 只做保守判断（同模式、同 method 集、earlier 的 url 是 later 的子串），
- * 宁可漏报也不误报 —— 误报的提示会让用户困惑。
+ * 只做保守判断（同模式、域名作用域覆盖、method 集覆盖、earlier 的 url 是 later 的子串），
+ * 宁可漏报也不误报 —— 误报的提示会让用户和 AI 困惑。
  */
-function isSubsumedBy(later: Rule, earlier: Rule): boolean {
+function isSubsumedBy(
+  later: Rule,
+  earlier: Rule,
+  laterScope: EffectiveHostScope,
+  earlierScope: EffectiveHostScope,
+): boolean {
   const a = earlier.match;
   const b = later.match;
   if (a.urlMode !== 'contains' || b.urlMode !== 'contains') return false;
   if (!b.url.includes(a.url)) return false;
+  if (!isHostScopeSubsumedBy(laterScope, earlierScope)) return false;
   if (a.methods.length === 0) return true;
   if (b.methods.length === 0) return false;
   return b.methods.every((m) => a.methods.includes(m));
+}
+
+/** later 命中的每个域名是否都必然被 earlier 命中（保守判断） */
+function isHostScopeSubsumedBy(later: EffectiveHostScope, earlier: EffectiveHostScope): boolean {
+  if (later.kind === 'none' || earlier.kind === 'none') return false;
+  if (earlier.kind === 'all') return true;
+  if (later.kind === 'all') return false;
+
+  if (earlier.kind === 'include' && later.kind === 'include') {
+    return later.patterns.every((b) => earlier.patterns.some((a) => hostPatternCovers(a, b)));
+  }
+  if (earlier.kind === 'exclude' && later.kind === 'exclude') {
+    return earlier.patterns.every((a) => later.patterns.some((b) => hostPatternCovers(b, a)));
+  }
+  if (earlier.kind === 'exclude' && later.kind === 'include') {
+    return later.patterns.every((b) => earlier.patterns.every((a) => !hostPatternsCanOverlap(a, b)));
+  }
+  return false;
+}
+
+function normalizeHostPatterns(patterns: string[]): string[] {
+  return patterns.map((p) => p.trim().toLowerCase()).filter(Boolean);
+}
+
+/**
+ * 提取无中间通配符的根域名（匹配 `h === base || h.endsWith('.' + base)` 的形态）。
+ * 如 `jd.com` / `*.jd.com` → `jd.com`；含中间通配符如 `dev*.jd.com` 或 `*` 返回 null。
+ */
+function domainBase(pattern: string): string | null {
+  if (pattern === '*') return null;
+  if (!pattern.includes('*')) return pattern;
+  if (pattern.startsWith('*.') && !pattern.slice(2).includes('*')) return pattern.slice(2);
+  return null;
+}
+
+/** pattern `earlier` 是否覆盖 pattern `later` 能命中的所有域名 */
+function hostPatternCovers(earlier: string, later: string): boolean {
+  if (earlier === '*' || earlier === later) return true;
+  const baseA = domainBase(earlier);
+  if (baseA === null) return false;
+  const baseB = domainBase(later);
+  if (baseB !== null) return baseB === baseA || baseB.endsWith('.' + baseA);
+  return later.endsWith('.' + baseA);
+}
+
+/** 两个域名匹配模式是否存在可能同时命中的域名（与 matcher.ts 中 `*` 不跨点号语义一致） */
+function hostPatternsCanOverlap(a: string, b: string): boolean {
+  if (hostPatternCovers(a, b) || hostPatternCovers(b, a)) return true;
+  const baseA = domainBase(a);
+  const baseB = domainBase(b);
+  if (baseA !== null && baseB !== null) return false;
+  if (baseA !== null) return globCanOverlapDomain(b, baseA);
+  if (baseB !== null) return globCanOverlapDomain(a, baseB);
+  const labelsA = a.split('.');
+  const labelsB = b.split('.');
+  if (labelsA.length !== labelsB.length) return false;
+  return labelsA.every((la, i) => labelPatternsCanOverlap(la, labelsB[i]!));
+}
+
+function globCanOverlapDomain(glob: string, base: string): boolean {
+  const globLabels = glob.split('.');
+  const baseLabels = base.split('.');
+  if (globLabels.length < baseLabels.length) return false;
+  const offset = globLabels.length - baseLabels.length;
+  return baseLabels.every((label, i) => matchHostPattern(globLabels[offset + i]!, label));
+}
+
+function labelPatternsCanOverlap(a: string, b: string): boolean {
+  if (a === b) return true;
+  const aWild = a.includes('*');
+  const bWild = b.includes('*');
+  if (!aWild && !bWild) return false;
+  if (!aWild) return matchHostPattern(b, a);
+  if (!bWild) return matchHostPattern(a, b);
+  return true;
 }

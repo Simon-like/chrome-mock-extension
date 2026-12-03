@@ -30,7 +30,12 @@ import type { BridgeData, RedactedCapture } from '../../src/shared/bridge.js';
 import type { MockStore, Rule } from '../../src/core/types.js';
 import type { Command } from '../../src/core/command/types.js';
 import { createRuleDraft, createResponseSpec } from '../../src/core/store/defaults.js';
-import { findShadowedRules, validateRule } from '../../src/core/store/validate.js';
+import {
+  findShadowedRules,
+  getEffectiveHostScope,
+  hostScopesCanOverlap,
+  validateRule,
+} from '../../src/core/store/validate.js';
 import { captureToRuleDraft } from '../../src/core/capture/toRule.js';
 import { selectPageRules } from '../../src/core/store/pageRules.js';
 import { matchHostScope } from '../../src/core/engine/matcher.js';
@@ -497,7 +502,7 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
 
       const after = await getState();
       const notes = [
-        ...duplicateNotes(before, a.url, a.methods),
+        ...duplicateNotes(before, a.url, a.methods, a.hosts, placement.projectId, after.projects),
         ...shadowNotes(after, r.createdId ?? ''),
         ...scopeNotes(a.methods, a.hosts, placement.projectId),
       ];
@@ -565,6 +570,7 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
       type: 'CREATE_RULE',
       payload: { draft: { ...draft, projectId: placement.projectId, groupId: placement.groupId } },
     });
+    const after = await getState();
     return json({
       ...result,
       name: draft.name,
@@ -575,8 +581,15 @@ export function registerTools(server: McpServer, bridge: BridgeTransport): void 
       usedRedactedCapture: entry.redacted && a.body === undefined,
       warnings: [
         ...issues.map((issue) => issue.message),
-        ...duplicateNotes(store, draft.match.url, draft.match.methods),
-        ...shadowNotes(await getState(), result.createdId ?? ''),
+        ...duplicateNotes(
+          store,
+          draft.match.url,
+          draft.match.methods,
+          draft.match.hosts,
+          placement.projectId,
+          after.projects,
+        ),
+        ...shadowNotes(after, result.createdId ?? ''),
       ],
     });
   }));
@@ -809,7 +822,7 @@ function usesExtendedCommand(command: Command): boolean {
 /** 新规则是否被上面某条更宽泛的规则挡住了（或反过来挡住了别人） */
 function shadowNotes(store: MockStore, newRuleId: string): string[] {
   if (!newRuleId) return [];
-  const shadowed = findShadowedRules(store.rules);
+  const shadowed = findShadowedRules(store.rules, store.projects);
   const nameOf = (id: string) => store.rules.find((r) => r.id === id)?.name ?? id;
   const out: string[] = [];
 
@@ -830,11 +843,23 @@ function shadowNotes(store: MockStore, newRuleId: string): string[] {
 }
 
 /** 同一个 URL 已经有规则了 —— 多半该改而不是再建一条 */
-function duplicateNotes(store: MockStore, url: string, methods?: string[]): string[] {
+function duplicateNotes(
+  store: MockStore,
+  url: string,
+  methods?: string[],
+  hosts?: string[],
+  projectId?: string | null,
+  projects = store.projects,
+): string[] {
   const u = url.trim().toLowerCase();
   if (!u) return [];
+  const projectMap = new Map(projects.map((p) => [p.id, p]));
+  const incomingScope = getEffectiveHostScope(hosts ?? [], projectMap.get(projectId ?? ''));
   const dup = store.rules.filter((r) => {
     if (r.match.url.trim().toLowerCase() !== u) return false;
+    // 域名作用域不重叠就不算冲突（不同测试环境 / 不同项目 Mock 同一路径是常见场景）
+    const existingScope = getEffectiveHostScope(r.match.hosts, projectMap.get(r.projectId ?? ''));
+    if (!hostScopesCanOverlap(incomingScope, existingScope)) return false;
     // 方法不重叠就不算冲突（GET 一条、POST 一条是合理的）
     if (!methods || methods.length === 0 || r.match.methods.length === 0) return true;
     return r.match.methods.some((m) => methods.includes(m));

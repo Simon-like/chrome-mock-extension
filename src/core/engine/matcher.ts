@@ -136,7 +136,7 @@ export function matchHost(hosts: string[], host: string): boolean {
  * 最后一种用通配转正则实现，且 * 不跨越点号 —— 否则 *.jd.com
  * 会把 evil.com/jd.com 之类的东西也匹配上。
  */
-function matchHostPattern(pattern: string, host: string): boolean {
+export function matchHostPattern(pattern: string, host: string): boolean {
   const p = pattern.trim().toLowerCase();
   const h = host.trim().toLowerCase();
   if (!p) return false;

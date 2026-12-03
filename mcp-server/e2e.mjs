@@ -474,6 +474,29 @@ async function main() {
   check('同 URL 重复建规则会被提示', dup.content[0].text.includes('已经有匹配同一 URL 的规则'));
   check('并建议改用 update_mock', dup.content[0].text.includes('update_mock'));
 
+  const diffHost = await client.callTool({
+    name: 'create_mock',
+    arguments: {
+      name: '订单详情（管理端）',
+      url: '/api/order/detail',
+      methods: ['GET'],
+      hosts: ['admin.example.com'],
+      body: '{"id":2}',
+    },
+  });
+  check(
+    '不同域名同 URL 不误报重复或遮蔽',
+    !diffHost.content[0].text.includes('⚠️'),
+    diffHost.content[0].text,
+  );
+  const diffHostRuleId = ext.store.rules.at(-1)?.id;
+  const conflictsRes = await client.callTool({ name: 'list_rule_conflicts', arguments: {} });
+  const conflictsJson = JSON.parse(conflictsRes.content[0].text);
+  check(
+    'list_rule_conflicts 不把不同域名的规则误报为遮蔽',
+    !conflictsJson.conflicts.some((c) => c.ruleId === diffHostRuleId || c.shadowedById === diffHostRuleId),
+  );
+
   const wide = await client.callTool({
     name: 'create_mock',
     arguments: { name: '没限定范围', url: '/api/anything', body: '{}' },
