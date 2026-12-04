@@ -128,33 +128,53 @@ export function matchHost(hosts: string[], host: string): boolean {
 }
 
 /**
- * 域名匹配。三种写法：
+ * 拆分 host 字符串为 hostname 与可选端口。
+ * 支持普通域名、IPv4、带方括号的 IPv6（如 `[::1]:5173`）以及通配模式（如 `*.jd.com:8080`）。
+ */
+export function splitHostPort(raw: string): { hostname: string; port: string | null } {
+  const s = raw.trim().toLowerCase();
+  const match = s.match(/^(\[[^\]]+\]|[^:]+):(\d+)$/);
+  if (match) {
+    return { hostname: match[1]!, port: match[2]! };
+  }
+  return { hostname: s, port: null };
+}
+
+/**
+ * 域名匹配。支持可选端口，三种主机写法：
  *   jdpay.com     精确 + 自动含子域（api.jdpay.com 命中）
  *   *.jdpay.com   通配子域，同时也命中裸域 jdpay.com
  *   *-test.jd.com  * 可出现在任意位置，匹配除点号外的任意字符
+ *
+ * 端口规则：
+ *   - pattern 未指定端口（如 localhost、*.jd.com）：匹配该域名下的任意端口
+ *   - pattern 显式指定端口（如 localhost:5173）：仅匹配同一端口
  *
  * 最后一种用通配转正则实现，且 * 不跨越点号 —— 否则 *.jd.com
  * 会把 evil.com/jd.com 之类的东西也匹配上。
  */
 export function matchHostPattern(pattern: string, host: string): boolean {
-  const p = pattern.trim().toLowerCase();
-  const h = host.trim().toLowerCase();
-  if (!p) return false;
+  const p = splitHostPort(pattern);
+  const h = splitHostPort(host);
+  if (!p.hostname) return false;
 
-  if (p === '*') return true;
+  if (p.port !== null && p.port !== h.port) return false;
+
+  if (p.hostname === '*') return true;
+  if (!h.hostname) return false;
 
   // *.example.com：通配子域，同时也命中裸域
-  if (p.startsWith('*.') && !p.slice(2).includes('*')) {
-    const base = p.slice(2);
-    return h === base || h.endsWith('.' + base);
+  if (p.hostname.startsWith('*.') && !p.hostname.slice(2).includes('*')) {
+    const base = p.hostname.slice(2);
+    return h.hostname === base || h.hostname.endsWith('.' + base);
   }
 
-  if (p.includes('*')) {
-    const re = hostGlobToRegExp(p);
-    return re ? re.test(h) : false;
+  if (p.hostname.includes('*')) {
+    const re = hostGlobToRegExp(p.hostname);
+    return re ? re.test(h.hostname) : false;
   }
 
-  return h === p || h.endsWith('.' + p);
+  return h.hostname === p.hostname || h.hostname.endsWith('.' + p.hostname);
 }
 
 const hostGlobCache = new Map<string, RegExp | null>();
@@ -312,6 +332,7 @@ function now(): number {
 
 /** 规则变更后清缓存，避免用旧的编译结果 */
 export function clearMatcherCache(): void {
+  hostGlobCache.clear();
   wildcardCache.clear();
   regexCache.clear();
 }

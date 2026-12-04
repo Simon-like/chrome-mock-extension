@@ -497,6 +497,48 @@ async function main() {
     !conflictsJson.conflicts.some((c) => c.ruleId === diffHostRuleId || c.shadowedById === diffHostRuleId),
   );
 
+  // 同主机不同端口（本地多服务并行开发）不误报重复或遮蔽；不带端口则正确识别遮蔽
+  await client.callTool({
+    name: 'create_mock',
+    arguments: {
+      name: '本地服务 A',
+      url: '/api/local-port-check',
+      methods: ['GET'],
+      hosts: ['localhost:5173'],
+      body: '{"port":5173}',
+    },
+  });
+  const localPortRuleA = ext.store.rules.at(-1)?.id;
+  const localPortB = await client.callTool({
+    name: 'create_mock',
+    arguments: {
+      name: '本地服务 B',
+      url: '/api/local-port-check',
+      methods: ['GET'],
+      hosts: ['localhost:3000'],
+      body: '{"port":3000}',
+    },
+  });
+  const localPortRuleB = ext.store.rules.at(-1)?.id;
+  check(
+    '同主机不同端口同 URL 不误报重复或遮蔽',
+    !localPortB.content[0].text.includes('⚠️'),
+    localPortB.content[0].text,
+  );
+  const localPortConflicts = JSON.parse(
+    (await client.callTool({ name: 'list_rule_conflicts', arguments: {} })).content[0].text,
+  );
+  check(
+    'list_rule_conflicts 不把同主机不同端口误报为遮蔽',
+    !localPortConflicts.conflicts.some(
+      (c) =>
+        c.ruleId === localPortRuleA ||
+        c.ruleId === localPortRuleB ||
+        c.shadowedById === localPortRuleA ||
+        c.shadowedById === localPortRuleB,
+    ),
+  );
+
   const wide = await client.callTool({
     name: 'create_mock',
     arguments: { name: '没限定范围', url: '/api/anything', body: '{}' },

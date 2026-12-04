@@ -10,6 +10,7 @@ import { useStore } from '@ui/useStore.js';
 import { Switch } from '@ui/Switch.js';
 import type { Rule } from '@core/types.js';
 import { selectPageRules } from '@core/store/pageRules.js';
+import { hostFromPageUrl } from '@core/store/organize.js';
 import { fetchCaptures } from '@shared/rpc.js';
 import { probeTabDynamicSupport, readTabEngineStats } from '@shared/pageDiagnostics.js';
 import type { EngineStats } from '@shared/bridge.js';
@@ -242,13 +243,14 @@ async function readEngineStats(): Promise<EngineStats | null> {
 async function readPageContext(): Promise<PageContext | null> {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id || !/^https?:/.test(tab.url ?? '')) return null;
+    const host = hostFromPageUrl(tab?.url);
+    if (!tab?.id || !host) return null;
     const captures = await fetchCaptures(tab.id);
     const hitRuleIds = [...captures]
       .reverse()
       .map((entry) => entry.ruleId)
       .filter((id): id is string => !!id);
-    return { host: new URL(tab.url!).hostname.toLowerCase(), hitRuleIds };
+    return { host, hitRuleIds };
   } catch {
     return null;
   }

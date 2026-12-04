@@ -138,16 +138,29 @@ describe('findShadowedRules（域名与项目作用域感知）', () => {
 
     expect(findShadowedRules([r1, r2]).size).toBe(0);
   });
+
+  it('带端口场景：同域名不同端口不误报遮蔽，不带端口覆盖带端口、反之不覆盖', () => {
+    const r5173 = makeRule('r5173', { url: '/api/list', hosts: ['localhost:5173'] });
+    const r3000 = makeRule('r3000', { url: '/api/list', hosts: ['localhost:3000'] });
+    expect(findShadowedRules([r5173, r3000]).size).toBe(0);
+
+    const rAny = makeRule('rAny', { url: '/api/list', hosts: ['localhost'] });
+    expect(findShadowedRules([rAny, r5173]).get('r5173')).toBe('rAny');
+    expect(findShadowedRules([r5173, rAny]).size).toBe(0);
+  });
 });
 
 describe('hostScopesCanOverlap', () => {
-  it('区分不相交域名与重叠域名（含通配符与项目排除）', () => {
+  it('区分不相交域名与重叠域名（含通配符、端口与项目排除）', () => {
     const a = getEffectiveHostScope(['dev1.example.com']);
     const b = getEffectiveHostScope(['dev2.example.com']);
     const wild = getEffectiveHostScope(['*.example.com']);
     const inlineGlob = getEffectiveHostScope(['dev*.example.com']);
     const otherGlob = getEffectiveHostScope(['prod*.example.com']);
     const excA = getEffectiveHostScope([], makeProject('p', 'exclude', ['dev1.example.com']));
+    const p5173 = getEffectiveHostScope(['localhost:5173']);
+    const p3000 = getEffectiveHostScope(['localhost:3000']);
+    const pLocal = getEffectiveHostScope(['localhost']);
 
     expect(hostScopesCanOverlap(a, b)).toBe(false);
     expect(hostScopesCanOverlap(a, wild)).toBe(true);
@@ -155,6 +168,8 @@ describe('hostScopesCanOverlap', () => {
     expect(hostScopesCanOverlap(a, otherGlob)).toBe(false);
     expect(hostScopesCanOverlap(a, excA)).toBe(false);
     expect(hostScopesCanOverlap(b, excA)).toBe(true);
+    expect(hostScopesCanOverlap(p5173, p3000)).toBe(false);
+    expect(hostScopesCanOverlap(p5173, pLocal)).toBe(true);
   });
 });
 

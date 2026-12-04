@@ -58,4 +58,35 @@ describe('selectPageRules', () => {
     const result = selectPageRules(store, 'a.test', [scoped[1]!.id, scoped[0]!.id]);
     expect(result.rules.slice(0, 2).map((rule) => rule.name)).toEqual(['B 项目', 'A 项目']);
   });
+
+  it('本地带端口页面同时识别同端口与不限端口的规则，排除其他端口', () => {
+    let seq = 0;
+    const id = () => `local-${++seq}`;
+    const store = createDefaultStore();
+    store.rules.push(
+      materializeRule(
+        createRuleDraft({
+          name: 'Vite 抓包规则',
+          match: { urlMode: 'contains', url: '/api/a', methods: [], hosts: ['localhost:5173'] },
+        }),
+        id,
+      ),
+      materializeRule(
+        createRuleDraft({
+          name: '通用本地规则',
+          match: { urlMode: 'contains', url: '/api/b', methods: [], hosts: ['localhost'] },
+        }),
+        id,
+      ),
+      materializeRule(
+        createRuleDraft({
+          name: '其他端口规则',
+          match: { urlMode: 'contains', url: '/api/c', methods: [], hosts: ['localhost:3000'] },
+        }),
+        id,
+      ),
+    );
+    const result = selectPageRules(store, 'localhost:5173', []);
+    expect(result.rules.map((rule) => rule.name)).toEqual(['Vite 抓包规则', '通用本地规则']);
+  });
 });

@@ -10,7 +10,7 @@
  * 阻止保存太粗暴，提示 + 运行时耗时预算（matcher.ts）是更稳的组合。
  */
 
-import { matchHostPattern } from '../engine/matcher.js';
+import { matchHostPattern, splitHostPort } from '../engine/matcher.js';
 import type { MatchCondition, Project, ResponseSpec, Rule, RuleDraft } from '../types.js';
 
 export interface ValidationIssue {
@@ -315,8 +315,17 @@ function domainBase(pattern: string): string | null {
   return null;
 }
 
-/** pattern `earlier` 是否覆盖 pattern `later` 能命中的所有域名 */
+/** pattern `earlier` 是否覆盖 pattern `later` 能命中的所有域名与端口 */
 function hostPatternCovers(earlier: string, later: string): boolean {
+  const ea = splitHostPort(earlier);
+  const la = splitHostPort(later);
+  if (!ea.hostname || !la.hostname) return false;
+  // earlier 限定了端口时，只有 later 同样限定到该端口才能被完全覆盖
+  if (ea.port !== null && ea.port !== la.port) return false;
+  return hostnamePatternCovers(ea.hostname, la.hostname);
+}
+
+function hostnamePatternCovers(earlier: string, later: string): boolean {
   if (earlier === '*' || earlier === later) return true;
   const baseA = domainBase(earlier);
   if (baseA === null) return false;
@@ -325,9 +334,17 @@ function hostPatternCovers(earlier: string, later: string): boolean {
   return later.endsWith('.' + baseA);
 }
 
-/** 两个域名匹配模式是否存在可能同时命中的域名（与 matcher.ts 中 `*` 不跨点号语义一致） */
+/** 两个域名匹配模式是否存在可能同时命中的域名与端口（与 matcher.ts 语义一致） */
 function hostPatternsCanOverlap(a: string, b: string): boolean {
-  if (hostPatternCovers(a, b) || hostPatternCovers(b, a)) return true;
+  const pa = splitHostPort(a);
+  const pb = splitHostPort(b);
+  if (!pa.hostname || !pb.hostname) return false;
+  if (pa.port !== null && pb.port !== null && pa.port !== pb.port) return false;
+  return hostnamePatternsCanOverlap(pa.hostname, pb.hostname);
+}
+
+function hostnamePatternsCanOverlap(a: string, b: string): boolean {
+  if (hostnamePatternCovers(a, b) || hostnamePatternCovers(b, a)) return true;
   const baseA = domainBase(a);
   const baseB = domainBase(b);
   if (baseA !== null && baseB !== null) return false;

@@ -210,7 +210,9 @@ export function hostFromPageUrl(pageUrl?: string | null): string | null {
   if (!pageUrl) return null;
   try {
     const url = new URL(pageUrl);
-    return /^https?:$/.test(url.protocol) ? url.hostname.toLowerCase() : null;
+    // 用 url.host 保留非默认端口（如 localhost:5173），与 normalizeRequest / captureToRuleDraft 对齐；
+    // 标准 80/443 端口下 URL.host 自动省略端口号。
+    return /^https?:$/.test(url.protocol) ? url.host.toLowerCase() : null;
   } catch {
     return null;
   }

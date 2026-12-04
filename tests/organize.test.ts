@@ -124,8 +124,10 @@ describe('organizeLegacyRules', () => {
 });
 
 describe('hostFromPageUrl', () => {
-  it('只接受 http(s) 活动页', () => {
+  it('只接受 http(s) 活动页，保留非默认端口并省略默认端口', () => {
     expect(hostFromPageUrl('https://IDT.JD.COM/path')).toBe('idt.jd.com');
+    expect(hostFromPageUrl('https://IDT.JD.COM:443/path')).toBe('idt.jd.com');
+    expect(hostFromPageUrl('http://localhost:5173/dashboard')).toBe('localhost:5173');
     expect(hostFromPageUrl('chrome://extensions')).toBeNull();
   });
 });

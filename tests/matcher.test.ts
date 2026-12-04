@@ -13,7 +13,9 @@ import {
   findMatchingRule,
   getBannedPatterns,
   matchHost,
+  matchHostPattern,
   matchUrl,
+  splitHostPort,
   testWildcard,
 } from '../src/core/engine/matcher.js';
 import { normalizeRequest } from '../src/core/engine/normalize.js';
@@ -142,6 +144,31 @@ describe('matchHost', () => {
   it('不会把 xxa.com 误判为 a.com 的子域', () => {
     expect(matchHost(['a.com'], 'xxa.com')).toBe(false);
   });
+
+  it('不带端口的模式自动匹配非默认端口（本地开发 localhost:5173 等）', () => {
+    expect(matchHost(['localhost'], 'localhost:5173')).toBe(true);
+    expect(matchHost(['127.0.0.1'], '127.0.0.1:8080')).toBe(true);
+    expect(matchHost(['*.example.com'], 'dev.example.com:8080')).toBe(true);
+    expect(matchHost(['example.com'], 'api.example.com:8443')).toBe(true);
+    expect(matchHost(['dev*.example.com'], 'dev2.example.com:3000')).toBe(true);
+  });
+
+  it('显式指定端口时仅匹配同一端口', () => {
+    expect(matchHost(['localhost:5173'], 'localhost:5173')).toBe(true);
+    expect(matchHost(['localhost:5173'], 'localhost:3000')).toBe(false);
+    expect(matchHost(['localhost:5173'], 'localhost')).toBe(false);
+    expect(matchHost(['*.example.com:8080'], 'dev.example.com:8080')).toBe(true);
+    expect(matchHost(['*.example.com:8080'], 'dev.example.com:9000')).toBe(false);
+    expect(matchHost(['*:5173'], 'localhost:5173')).toBe(true);
+    expect(matchHost(['*:5173'], 'localhost:3000')).toBe(false);
+  });
+
+  it('支持 IPv6 带端口与不带端口', () => {
+    expect(splitHostPort('[::1]:5173')).toEqual({ hostname: '[::1]', port: '5173' });
+    expect(matchHostPattern('[::1]', '[::1]:5173')).toBe(true);
+    expect(matchHostPattern('[::1]:5173', '[::1]:5173')).toBe(true);
+    expect(matchHostPattern('[::1]:5173', '[::1]:3000')).toBe(false);
+  });
 });
 
 describe('findMatchingRule', () => {
@@ -192,6 +219,27 @@ describe('findMatchingRule', () => {
       groups: [{ id: 'g1', name: '组', projectId: null, collapsed: false, defaultShellTemplateId: null }],
     };
     expect(findMatchingRule(store, req('https://a.com/api/x'))).toBeNull();
+  });
+
+  it('规则或项目不带端口时也能命中本地带端口请求', () => {
+    const store: MockStore = {
+      ...storeWith([
+        makeRule({
+          projectId: 'p-local',
+          match: { urlMode: 'contains', url: '/api/goods', methods: ['GET'], hosts: [] },
+        }),
+      ]),
+      projects: [
+        {
+          id: 'p-local',
+          name: '本地开发',
+          hostScope: { mode: 'include', patterns: ['localhost'] },
+          defaultShellTemplateId: null,
+        },
+      ],
+    };
+    expect(findMatchingRule(store, req('http://localhost:5173/api/goods'))).not.toBeNull();
+    expect(findMatchingRule(store, req('http://other.test:5173/api/goods'))).toBeNull();
   });
 });
 
