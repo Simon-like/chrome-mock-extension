@@ -18,6 +18,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { reduce } from './dist/src/core/command/reducer.js';
 import { createDefaultStore, createResponseSpec } from './dist/src/core/store/defaults.js';
+import { redactCapture } from './dist/src/core/mcp/redact.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER = resolve(HERE, 'dist/mcp-server/src/index.js');
@@ -389,6 +390,42 @@ async function main() {
   check(
     '游标可以续读剩余响应',
     JSON.parse(nextChunk.content[0].text).body === 'age":"Not Found"}',
+  );
+
+  // 回归：截断 JSON、数组 PII 与 OAuth hash URL 经真实脱敏链路后不向 AI 泄露
+  ext.captures.push({
+    ...redactCapture({
+      id: 'c-redacted-edge',
+      at: Date.now(),
+      url: 'https://shop.example.com/api/profile?tag=ok&tag=alice@jd.com#access_token=oauth_secret_99',
+      method: 'GET',
+      api: 'fetch',
+      mocked: false,
+      ruleId: null,
+      ruleName: null,
+      status: 200,
+      body: '{"access_token":"trunc_tok","emails":["bob@jd.com"],"phones":["13800138000"],"tail":"cut',
+      truncated: true,
+      durationMs: 15,
+    }),
+    tabId: 7,
+  });
+  const redactedEdge = await client.callTool({
+    name: 'get_request_detail',
+    arguments: { id: 'c-redacted-edge', body_mode: 'sample' },
+  });
+  ext.captures.pop();
+  const redactedEdgeJson = JSON.parse(redactedEdge.content[0].text);
+  check(
+    '截断 JSON、数组 PII 与 OAuth hash URL 经脱敏链路后不泄露敏感信息',
+    redactedEdgeJson.redacted === true &&
+      !redactedEdgeJson.url.includes('alice@jd.com') &&
+      !redactedEdgeJson.url.includes('oauth_secret_99') &&
+      !redactedEdgeJson.body.includes('trunc_tok') &&
+      !redactedEdgeJson.body.includes('bob@jd.com') &&
+      !redactedEdgeJson.body.includes('13800138000') &&
+      redactedEdgeJson.body.includes('[REDACTED]'),
+    JSON.stringify(redactedEdgeJson),
   );
 
   const rules = await client.callTool({ name: 'list_rules', arguments: {} });

@@ -57,6 +57,11 @@ describe('looksLikeSecret', () => {
     expect(looksLikeSecret('0123456789abcdef0123456789abcdef')).toBe(true);
   });
 
+  it('识别 Bearer 令牌值', () => {
+    expect(looksLikeSecret(`Bearer ${JWT}`)).toBe(true);
+    expect(looksLikeSecret('Bearer sk-live-1234567890abcdef')).toBe(true);
+  });
+
   it('普通值不误伤', () => {
     for (const v of ['1001', 'hello', '2026-08-06', 'abc.def', 'a'.repeat(10)]) {
       expect(looksLikeSecret(v), v).toBe(false);
@@ -78,8 +83,9 @@ describe('looksLikePii', () => {
     expect(looksLikePii('13800138000')).toBe(true);
   });
 
-  it('识别身份证号', () => {
+  it('识别身份证号，不误伤 18 位雪花 ID', () => {
     expect(looksLikePii('11010119900307821X')).toBe(true);
+    expect(looksLikePii('184938271645281920')).toBe(false);
   });
 
   it('不误伤同样是 11 位数字的订单号 / 时间戳', () => {
@@ -140,6 +146,45 @@ describe('redactUrl', () => {
     expect(out).not.toContain('abc123');
     expect(out).toBe(`not a url?${REDACTED}`);
   });
+
+  it('非法 URL 含 hash 片段时同样保守截断', () => {
+    const out = redactUrl('not a url#access_token=abc123');
+    expect(out).not.toContain('abc123');
+    expect(out).toBe(`not a url#${REDACTED}`);
+  });
+
+  it('同名查询参数逐项检测，第二项敏感值不漏网', () => {
+    const out = redactUrl(`https://a.com/api/x?tag=ok&tag=alice@jd.com&k=1&k=${JWT}`);
+    expect(out).toContain('tag=ok');
+    expect(out).toContain(`tag=${REDACTED}`);
+    expect(out).toContain('k=1');
+    expect(out).toContain(`k=${REDACTED}`);
+    expect(out).not.toContain('alice@jd.com');
+    expect(out).not.toContain(JWT);
+  });
+
+  it('打掉 URL 里的 userinfo 用户名与密码', () => {
+    const out = redactUrl('https://admin:s3cr3t@internal.example.com/api/list?page=1');
+    expect(out).not.toContain('admin');
+    expect(out).not.toContain('s3cr3t');
+    expect(out).toContain(`${REDACTED}:${REDACTED}@internal.example.com/api/list?page=1`);
+  });
+
+  it('打掉 OAuth / SPA hash 片段里的 token 与 PII，不影响普通 hash 路由', () => {
+    const oauth = redactUrl(`https://app.example.com/#access_token=tok_xyz&expires_in=3600`);
+    expect(oauth).not.toContain('tok_xyz');
+    expect(oauth).toBe(`https://app.example.com/#access_token=${REDACTED}&expires_in=3600`);
+
+    const spaCallback = redactUrl(
+      'https://app.example.com/#/callback?token=sec_99&contact=alice@jd.com&next=/home',
+    );
+    expect(spaCallback).not.toContain('sec_99');
+    expect(spaCallback).not.toContain('alice@jd.com');
+    expect(spaCallback).toContain('next=/home');
+
+    const normalSpa = 'https://app.example.com/#/orders?page=1&size=20';
+    expect(redactUrl(normalSpa)).toBe(normalSpa);
+  });
 });
 
 describe('redactValue', () => {
@@ -150,6 +195,29 @@ describe('redactValue', () => {
   it('递归进嵌套对象和数组', () => {
     const out = redactValue({ data: { list: [{ password: 'p', id: 1 }] } }) as any;
     expect(out.data.list[0]).toEqual({ password: REDACTED, id: 1 });
+  });
+
+  it('数组内的敏感字符串与顶层字符串同样按值打码', () => {
+    const out = redactValue({
+      emails: ['alice@jd.com', 'public'],
+      phones: ['13800138000', '20260807142'],
+      values: [JWT, 'ok'],
+    }) as any;
+    expect(out).toEqual({
+      emails: [REDACTED, 'public'],
+      phones: [REDACTED, '20260807142'],
+      values: [REDACTED, 'ok'],
+    });
+    expect(redactValue('alice@jd.com')).toBe(REDACTED);
+    expect(redactValue(JWT)).toBe(REDACTED);
+  });
+
+  it('超过递归深度上限的复杂结构保守打码而非原样透传', () => {
+    let deep: Record<string, unknown> = { access_token: 'secret_deep' };
+    for (let i = 0; i < 15; i++) deep = { nested: deep };
+    const out = JSON.stringify(redactValue(deep));
+    expect(out).not.toContain('secret_deep');
+    expect(out).toContain(REDACTED);
   });
 
   it('键名普通但值是 JWT 时也打掉', () => {
@@ -195,6 +263,38 @@ describe('redactBody', () => {
 
   it('文本里裸露的 JWT 会被打掉', () => {
     expect(redactBody(`somewhere ${JWT} here`)).not.toContain(JWT);
+  });
+
+  it('超长被截断的残缺 JSON 仍能打掉敏感键、未闭合敏感值与 PII', () => {
+    const truncated =
+      '{"user":{"access_token":"sec_12345","email":"alice@jd.com","mobile":"13800138000",' +
+      '"emails":["bob@jd.com"],"orderId":"20260807142","snowflakeId":"184938271645281920",' +
+      '"isMobile":true},"clientSecret":"truncated_secret_at_256kb';
+    const out = redactBody(truncated)!;
+    expect(out).not.toContain('sec_12345');
+    expect(out).not.toContain('alice@jd.com');
+    expect(out).not.toContain('bob@jd.com');
+    expect(out).not.toContain('13800138000');
+    expect(out).not.toContain('truncated_secret_at_256kb');
+    // 正常业务字段不被误伤
+    expect(out).toContain('"orderId":"20260807142"');
+    expect(out).toContain('"snowflakeId":"184938271645281920"');
+    expect(out).toContain('"isMobile":true');
+  });
+
+  it('非 JSON 文本中的裸 PII、Bearer 令牌与带引号 query 都能准确打码且不误伤时间戳', () => {
+    const raw =
+      'contact alice@jd.com tel 13800138000 id 11010119900307821X ' +
+      'ts 1700000000000 header Bearer sk-live-1234567890abcdef ' +
+      '<a href="https://a.com?token=abc123">';
+    const out = redactBody(raw)!;
+    expect(out).not.toContain('alice@jd.com');
+    expect(out).not.toContain('13800138000');
+    expect(out).not.toContain('11010119900307821X');
+    expect(out).not.toContain('sk-live-1234567890abcdef');
+    expect(out).not.toContain('abc123');
+    expect(out).toContain('ts 1700000000000');
+    expect(out).toContain(`<a href="https://a.com?token=${REDACTED}">`);
   });
 
   it('null / 空串原样返回', () => {
