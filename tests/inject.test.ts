@@ -215,6 +215,138 @@ describe('fetch 拦截', () => {
     const res = await fetch('/api/shelled');
     expect(await res.json()).toEqual({ status: 0, message: 'ok', data: [7, 8] });
   });
+
+  it('204 / 205 / 304 空响应体状态码不会因默认 body 抛 TypeError', async () => {
+    await pushSnapshot(
+      snapshotOf([
+        rule({
+          match: { urlMode: 'contains', url: '/api/no-content', methods: ['DELETE'], hosts: [] },
+          variants: [{ name: '默认', response: createResponseSpec({ status: 204, body: '{}' }) }],
+        }),
+        rule({
+          match: { urlMode: 'contains', url: '/api/reset-content', methods: [], hosts: [] },
+          variants: [{ name: '默认', response: createResponseSpec({ status: 205, body: '{}' }) }],
+        }),
+        rule({
+          match: { urlMode: 'contains', url: '/api/not-modified', methods: [], hosts: [] },
+          variants: [{ name: '默认', response: createResponseSpec({ status: 304, body: '{}' }) }],
+        }),
+      ]),
+    );
+
+    const res204 = await fetch('/api/no-content', { method: 'DELETE' });
+    expect(res204.status).toBe(204);
+    expect(res204.statusText).toBe('No Content');
+    expect(await res204.text()).toBe('');
+
+    const res205 = await fetch('/api/reset-content');
+    expect(res205.status).toBe(205);
+    expect(res205.statusText).toBe('Reset Content');
+    expect(await res205.text()).toBe('');
+
+    const res304 = await fetch('/api/not-modified');
+    expect(res304.status).toBe(304);
+    expect(res304.statusText).toBe('Not Modified');
+    expect(await res304.text()).toBe('');
+  });
+});
+
+describe('fetch 取消与客户端超时（AbortSignal）', () => {
+  it('调用前已 abort 的 signal 立即 reject，不放行真实请求', async () => {
+    await pushSnapshot(
+      snapshotOf([
+        rule({
+          match: { urlMode: 'contains', url: '/api/pre-aborted', methods: [], hosts: [] },
+          variants: [{ name: '默认', response: createResponseSpec({ body: '{"ok":1}' }) }],
+        }),
+      ]),
+    );
+
+    passthroughFetch.mockClear();
+    const ac = new AbortController();
+    ac.abort(new DOMException('cancelled before send', 'AbortError'));
+
+    await expect(fetch('/api/pre-aborted', { signal: ac.signal })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(passthroughFetch).not.toHaveBeenCalled();
+  });
+
+  it('delayMs 延迟期间 abort 会立即以取消原因 reject', async () => {
+    await pushSnapshot(
+      snapshotOf([
+        rule({
+          match: { urlMode: 'contains', url: '/api/slow-abort', methods: [], hosts: [] },
+          variants: [{ name: '默认', response: createResponseSpec({ body: '{"ok":1}', delayMs: 200 }) }],
+        }),
+      ]),
+    );
+
+    const ac = new AbortController();
+    const started = Date.now();
+    const promise = fetch('/api/slow-abort', { signal: ac.signal });
+    setTimeout(() => ac.abort(), 20);
+
+    await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(Date.now() - started).toBeLessThan(150);
+  });
+
+  it('behavior: timeout 在 signal 触发超时/取消时能够正常 reject', async () => {
+    await pushSnapshot(
+      snapshotOf([
+        rule({
+          match: { urlMode: 'contains', url: '/api/hang-timeout', methods: [], hosts: [] },
+          variants: [
+            { name: '超时', response: createResponseSpec({ behavior: 'timeout', body: '{}' }) },
+          ],
+        }),
+      ]),
+    );
+
+    const ac = new AbortController();
+    const timeoutErr = new DOMException('signal timed out', 'TimeoutError');
+    const promise = fetch('/api/hang-timeout', { signal: ac.signal });
+    setTimeout(() => ac.abort(timeoutErr), 20);
+
+    await expect(promise).rejects.toBe(timeoutErr);
+  });
+
+  it('behavior: networkError 在延迟期间被 abort 时优先返回取消错误而非 Failed to fetch', async () => {
+    await pushSnapshot(
+      snapshotOf([
+        rule({
+          match: { urlMode: 'contains', url: '/api/neterr-abort', methods: [], hosts: [] },
+          variants: [
+            { name: '断网', response: createResponseSpec({ behavior: 'networkError', delayMs: 200 }) },
+          ],
+        }),
+      ]),
+    );
+
+    const ac = new AbortController();
+    const promise = fetch('/api/neterr-abort', { signal: ac.signal });
+    setTimeout(() => ac.abort(), 20);
+
+    await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('Request 对象携带的 signal 同样生效', async () => {
+    await pushSnapshot(
+      snapshotOf([
+        rule({
+          match: { urlMode: 'contains', url: '/api/req-signal', methods: [], hosts: [] },
+          variants: [{ name: '默认', response: createResponseSpec({ body: '{"ok":1}', delayMs: 200 }) }],
+        }),
+      ]),
+    );
+
+    const ac = new AbortController();
+    const req = new Request('https://localhost/api/req-signal', { signal: ac.signal });
+    const promise = fetch(req);
+    setTimeout(() => ac.abort(), 20);
+
+    await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+  });
 });
 
 describe('XHR 拦截（axios 走这条）', () => {
@@ -339,6 +471,115 @@ describe('XHR 拦截（axios 走这条）', () => {
     expect(JSON.parse(b.responseText)).toEqual({ which: 'b' });
     expect(a.status).toBe(200);
     expect(b.status).toBe(201);
+  });
+
+  it('204 状态码下 XHR 返回空响应体（responseType=json 时 response 为 null）', async () => {
+    await pushSnapshot(
+      snapshotOf([
+        rule({
+          match: { urlMode: 'contains', url: '/api/xhr-204', methods: ['DELETE'], hosts: [] },
+          variants: [{ name: '默认', response: createResponseSpec({ status: 204, body: '{"ignored":1}' }) }],
+        }),
+      ]),
+    );
+
+    const x = await new Promise<XMLHttpRequest>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('DELETE', '/api/xhr-204');
+      xhr.responseType = 'json';
+      xhr.onload = () => resolve(xhr);
+      xhr.onerror = () => reject(new Error('xhr error'));
+      xhr.send();
+    });
+    expect(x.status).toBe(204);
+    expect(x.statusText).toBe('No Content');
+    expect(x.responseText).toBe('');
+    expect(x.response).toBeNull();
+  });
+
+  it('delayMs 期间调用 xhr.abort() 触发 abort/loadend 且不再派发 load', async () => {
+    await pushSnapshot(
+      snapshotOf([
+        rule({
+          match: { urlMode: 'contains', url: '/api/xhr-abort', methods: [], hosts: [] },
+          variants: [{ name: '默认', response: createResponseSpec({ body: '{"ok":1}', delayMs: 80 }) }],
+        }),
+      ]),
+    );
+
+    const events: string[] = [];
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', '/api/xhr-abort');
+    xhr.addEventListener('load', () => events.push('load'));
+    xhr.addEventListener('abort', () => events.push('abort'));
+    xhr.addEventListener('loadend', () => events.push('loadend'));
+    xhr.send();
+
+    // 延迟尚未结束前，readyState 不应提前变成 DONE(4)
+    expect(xhr.readyState).toBe(1);
+
+    xhr.abort();
+    expect(events).toEqual(['abort', 'loadend']);
+    expect(xhr.readyState).toBe(0);
+
+    // 等超过 delayMs，确认原定时器已被清理，不会补发幽灵 load
+    await new Promise((r) => setTimeout(r, 120));
+    expect(events).toEqual(['abort', 'loadend']);
+  });
+
+  it('behavior: timeout 在设置 xhr.timeout 时触发 timeout/loadend（适配 axios timeout）', async () => {
+    await pushSnapshot(
+      snapshotOf([
+        rule({
+          match: { urlMode: 'contains', url: '/api/xhr-hang', methods: [], hosts: [] },
+          variants: [{ name: '超时', response: createResponseSpec({ behavior: 'timeout', body: '{}' }) }],
+        }),
+      ]),
+    );
+
+    const events: string[] = [];
+    await new Promise<void>((resolve) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', '/api/xhr-hang');
+      xhr.timeout = 30;
+      xhr.addEventListener('load', () => events.push('load'));
+      xhr.addEventListener('timeout', () => events.push('timeout'));
+      xhr.addEventListener('loadend', () => {
+        events.push('loadend');
+        resolve();
+      });
+      xhr.send();
+    });
+
+    expect(events).toEqual(['timeout', 'loadend']);
+  });
+
+  it('xhr.timeout 小于 delayMs 时优先触发客户端 timeout 且抑制后续 load', async () => {
+    await pushSnapshot(
+      snapshotOf([
+        rule({
+          match: { urlMode: 'contains', url: '/api/xhr-slow-timeout', methods: [], hosts: [] },
+          variants: [{ name: '慢', response: createResponseSpec({ body: '{"ok":1}', delayMs: 120 }) }],
+        }),
+      ]),
+    );
+
+    const events: string[] = [];
+    await new Promise<void>((resolve) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', '/api/xhr-slow-timeout');
+      xhr.timeout = 25;
+      xhr.addEventListener('load', () => events.push('load'));
+      xhr.addEventListener('timeout', () => events.push('timeout'));
+      xhr.addEventListener('loadend', () => {
+        events.push('loadend');
+        resolve();
+      });
+      xhr.send();
+    });
+
+    await new Promise((r) => setTimeout(r, 130));
+    expect(events).toEqual(['timeout', 'loadend']);
   });
 });
 

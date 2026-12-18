@@ -35,6 +35,7 @@ const originalFetch = window.fetch;
 const XhrProto = XMLHttpRequest.prototype;
 const originalOpen = XhrProto.open;
 const originalSend = XhrProto.send;
+const originalAbort = XhrProto.abort;
 const originalSetRequestHeader = XhrProto.setRequestHeader;
 
 /** 健康度自检用的行为计数（不能用引用相等判断，见 04 §2） */
@@ -212,8 +213,63 @@ function fetchReplay(args: Parameters<typeof fetch>, method: string): ReplaySnap
     : { headers, body: null, bodyUnavailable: false };
 }
 
-function sleep(ms: number): Promise<void> {
-  return ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve();
+/** Fetch 规范中的 null-body 状态码：构造 Response 时 body 必须为 null，否则抛 TypeError */
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+function isNullBodyStatus(status: number): boolean {
+  return NULL_BODY_STATUSES.has(status);
+}
+
+function createAbortError(): Error {
+  try {
+    return new DOMException('The operation was aborted.', 'AbortError');
+  } catch {
+    const err = new Error('The operation was aborted.');
+    err.name = 'AbortError';
+    return err;
+  }
+}
+
+function abortReasonOf(signal: AbortSignal): unknown {
+  return 'reason' in signal && signal.reason !== undefined ? signal.reason : createAbortError();
+}
+
+function extractFetchSignal(args: Parameters<typeof fetch>): AbortSignal | undefined {
+  const [input, init] = args;
+  if (init && 'signal' in init) return init.signal ?? undefined;
+  if (input instanceof Request) return input.signal ?? undefined;
+  return undefined;
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(abortReasonOf(signal));
+  }
+  if (ms <= 0) return Promise.resolve();
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortReasonOf(signal));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function createMockFetchResponse(mock: MockResponse): Response {
+  // Response 构造器仅接受 [200, 599]，且 204/205/304 禁止携带非 null body
+  const status = mock.status >= 200 && mock.status <= 599 ? mock.status : 200;
+  const body = isNullBodyStatus(status) ? null : mock.body;
+  return new Response(body, {
+    status,
+    statusText: statusTextOf(status),
+    headers: mock.headers,
+  });
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -269,8 +325,14 @@ function hookFetch(): void {
 
     // 命中规则 —— 真实请求根本不会发出。
     // 这正是虚拟接口不会 404、不触发 CORS 预检的原因（02 §1.2）
+    const signal = extractFetchSignal(args);
+    if (signal?.aborted) {
+      return Promise.reject(abortReasonOf(signal));
+    }
+
     mockedCount++;
     const mock = makeMockResponse(rule, req);
+    const effectiveBody = isNullBodyStatus(mock.status) ? '' : mock.body;
     reportEvent(
       makeEntry(req, 'fetch', {
         mocked: true,
@@ -279,30 +341,30 @@ function hookFetch(): void {
         variantId: mock.variantId,
         variantName: mock.variantName,
         status: mock.status,
-        body: mock.body,
+        body: effectiveBody,
         bodyGen: mock.bodyGen,
         replay,
       }),
     );
 
     if (mock.behavior === 'networkError') {
-      return sleep(mock.delayMs).then(() =>
+      return sleepWithSignal(mock.delayMs, signal).then(() =>
         Promise.reject(new TypeError('Failed to fetch')),
       );
     }
     if (mock.behavior === 'timeout') {
-      // 永不 resolve，模拟请求挂起
-      return new Promise<Response>(() => {});
+      // 无 signal 时永不 resolve；带 AbortSignal / AbortSignal.timeout() 时遵循客户端取消与超时语义
+      return new Promise<Response>((_resolve, reject) => {
+        if (!signal) return;
+        if (signal.aborted) {
+          reject(abortReasonOf(signal));
+          return;
+        }
+        signal.addEventListener('abort', () => reject(abortReasonOf(signal)), { once: true });
+      });
     }
 
-    return sleep(mock.delayMs).then(
-      () =>
-        new Response(mock.body, {
-          status: mock.status,
-          statusText: statusTextOf(mock.status),
-          headers: mock.headers,
-        }),
-    );
+    return sleepWithSignal(mock.delayMs, signal).then(() => createMockFetchResponse(mock));
   };
 
   window.fetch = patched as typeof fetch;
@@ -343,13 +405,94 @@ function parseFetchArgs(args: Parameters<typeof fetch>): RequestInfo {
 // Hook XMLHttpRequest（axios 默认走这条）
 // ═══════════════════════════════════════════════════════════
 
+interface XhrMockState {
+  timers: ReturnType<typeof setTimeout>[];
+  settled: boolean;
+}
+
 interface XhrMeta {
   req: RequestInfo;
   headers: Record<string, string>;
   startedAt: number;
+  mockState?: XhrMockState;
 }
 
 const xhrMeta = new WeakMap<XMLHttpRequest, XhrMeta>();
+
+function clearXhrTimers(state: XhrMockState): void {
+  for (const timer of state.timers) clearTimeout(timer);
+  state.timers.length = 0;
+}
+
+function scheduleXhrTimer(
+  state: XhrMockState,
+  delayMs: number,
+  callback: () => void,
+): void {
+  const timer = setTimeout(() => {
+    if (state.settled) return;
+    state.settled = true;
+    clearXhrTimers(state);
+    callback();
+  }, delayMs);
+  state.timers.push(timer);
+}
+
+function defineXhrProp(xhr: XMLHttpRequest, prop: string, getter: () => unknown): void {
+  try {
+    Object.defineProperty(xhr, prop, { get: getter, configurable: true });
+  } catch {
+    /* 个别属性失败不影响整体 */
+  }
+}
+
+function defineXhrFailureState(xhr: XMLHttpRequest, readyState = 4): void {
+  defineXhrProp(xhr, 'readyState', () => readyState);
+  defineXhrProp(xhr, 'status', () => 0);
+  defineXhrProp(xhr, 'statusText', () => '');
+  defineXhrProp(xhr, 'responseText', () => '');
+  defineXhrProp(xhr, 'response', () => (xhr.responseType === 'json' ? null : ''));
+}
+
+function scheduleXhrClientTimeout(xhr: XMLHttpRequest, state: XhrMockState): void {
+  const timeoutMs = Number(xhr.timeout);
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return;
+
+  scheduleXhrTimer(state, timeoutMs, () => {
+    defineXhrFailureState(xhr, 4);
+    try {
+      xhr.dispatchEvent(new Event('readystatechange'));
+      xhr.dispatchEvent(new ProgressEvent('timeout'));
+      xhr.dispatchEvent(new ProgressEvent('loadend'));
+    } catch {
+      /* ignore */
+    }
+  });
+}
+
+const MOCKED_XHR_PROPS = [
+  'readyState',
+  'status',
+  'statusText',
+  'responseURL',
+  'responseText',
+  'response',
+  'getAllResponseHeaders',
+  'getResponseHeader',
+] as const;
+
+function cleanupMockedXhrProps(xhr: XMLHttpRequest): void {
+  const rec = xhr as unknown as Record<string, unknown>;
+  for (const prop of MOCKED_XHR_PROPS) {
+    try {
+      if (Object.prototype.hasOwnProperty.call(rec, prop)) {
+        delete rec[prop];
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+}
 
 function hookXhr(): void {
   XhrProto.open = function (
@@ -358,6 +501,12 @@ function hookXhr(): void {
     url: string | URL,
     ...rest: unknown[]
   ) {
+    const prev = xhrMeta.get(this);
+    if (prev?.mockState) {
+      prev.mockState.settled = true;
+      clearXhrTimers(prev.mockState);
+      cleanupMockedXhrProps(this);
+    }
     try {
       xhrMeta.set(this, {
         req: normalizeRequest(url, method, location.href),
@@ -384,6 +533,25 @@ function hookXhr(): void {
     return originalSetRequestHeader.call(this, name, value);
   };
 
+  XhrProto.abort = function (this: XMLHttpRequest) {
+    const state = xhrMeta.get(this)?.mockState;
+    if (!state) return originalAbort.call(this);
+    if (state.settled) return;
+
+    state.settled = true;
+    clearXhrTimers(state);
+    defineXhrFailureState(this, 4);
+    try {
+      this.dispatchEvent(new Event('readystatechange'));
+      this.dispatchEvent(new ProgressEvent('abort'));
+      this.dispatchEvent(new ProgressEvent('loadend'));
+    } catch {
+      /* ignore */
+    }
+    // XHR 规范：abort / loadend 派发完毕后 readyState 回到 UNSENT (0)
+    defineXhrProp(this, 'readyState', () => 0);
+  };
+
   XhrProto.send = function (this: XMLHttpRequest, body?: Document | XMLHttpRequestBodyInit | null) {
     const meta = xhrMeta.get(this);
     if (!meta) return originalSend.call(this, body ?? null);
@@ -401,7 +569,10 @@ function hookXhr(): void {
     }
 
     mockedCount++;
+    const mockState: XhrMockState = { timers: [], settled: false };
+    meta.mockState = mockState;
     const mock = makeMockResponse(rule, meta.req);
+    const effectiveBody = isNullBodyStatus(mock.status) ? '' : mock.body;
     reportEvent(
       makeEntry(meta.req, 'xhr', {
         mocked: true,
@@ -410,28 +581,33 @@ function hookXhr(): void {
         variantId: mock.variantId,
         variantName: mock.variantName,
         status: mock.status,
-        body: mock.body,
+        body: effectiveBody,
         bodyGen: mock.bodyGen,
         replay,
       }),
     );
 
     if (mock.behavior === 'timeout') {
-      return; // 永不回调，请求挂起
+      // 未设 xhr.timeout 时继续保持挂起；设置了 xhr.timeout 时按客户端超时触发 ontimeout
+      scheduleXhrClientTimeout(this, mockState);
+      return;
     }
     if (mock.behavior === 'networkError') {
-      setTimeout(() => {
+      scheduleXhrClientTimeout(this, mockState);
+      scheduleXhrTimer(mockState, mock.delayMs, () => {
+        defineXhrFailureState(this, 4);
         try {
+          this.dispatchEvent(new Event('readystatechange'));
           this.dispatchEvent(new ProgressEvent('error'));
           this.dispatchEvent(new ProgressEvent('loadend'));
         } catch {
           /* ignore */
         }
-      }, mock.delayMs);
+      });
       return;
     }
 
-    fulfillXhr(this, mock, meta.req.url);
+    fulfillXhr(this, mock, meta.req.url, mockState);
   };
 }
 
@@ -441,41 +617,42 @@ function hookXhr(): void {
  * status / responseText 等都是【原型上的只读 getter】，
  * 但在实例上重新 defineProperty 可以遮蔽原型的 getter —— 这是标准手法。
  */
-function fulfillXhr(xhr: XMLHttpRequest, mock: MockResponse, url: string): void {
-  const define = (prop: string, getter: () => unknown) => {
-    try {
-      Object.defineProperty(xhr, prop, { get: getter, configurable: true });
-    } catch {
-      /* 个别属性失败不影响整体 */
-    }
-  };
-
-  define('readyState', () => 4);
-  define('status', () => mock.status);
-  define('statusText', () => statusTextOf(mock.status));
-  define('responseURL', () => url);
-  define('responseText', () => mock.body);
-  define('response', () => {
-    if (xhr.responseType === 'json') {
-      try {
-        return JSON.parse(mock.body);
-      } catch {
-        return null;
-      }
-    }
-    return mock.body;
-  });
-
+function fulfillXhr(
+  xhr: XMLHttpRequest,
+  mock: MockResponse,
+  url: string,
+  state: XhrMockState,
+): void {
+  const effectiveBody = isNullBodyStatus(mock.status) ? '' : mock.body;
   const headerLines = Object.entries(mock.headers)
     .map(([k, v]) => `${k}: ${v}`)
     .join('\r\n');
-  xhr.getAllResponseHeaders = () => headerLines + '\r\n';
-  xhr.getResponseHeader = (name: string) =>
-    mock.headers[String(name).toLowerCase()] ?? null;
+
+  // 客户端设置了 xhr.timeout 且早于 delayMs 到达时，按真实 XHR 语义先触发 timeout
+  scheduleXhrClientTimeout(xhr, state);
 
   // 必须异步派发。同步派发会让 axios 等库的状态机错乱
-  //（send() 还没返回，onload 就已经触发了）
-  setTimeout(() => {
+  //（send() 还没返回，onload 就已经触发了）；属性也在到期时才切到 DONE(4)
+  scheduleXhrTimer(state, mock.delayMs, () => {
+    defineXhrProp(xhr, 'readyState', () => 4);
+    defineXhrProp(xhr, 'status', () => mock.status);
+    defineXhrProp(xhr, 'statusText', () => statusTextOf(mock.status));
+    defineXhrProp(xhr, 'responseURL', () => url);
+    defineXhrProp(xhr, 'responseText', () => effectiveBody);
+    defineXhrProp(xhr, 'response', () => {
+      if (xhr.responseType === 'json') {
+        try {
+          return JSON.parse(effectiveBody);
+        } catch {
+          return null;
+        }
+      }
+      return effectiveBody;
+    });
+    xhr.getAllResponseHeaders = () => headerLines + '\r\n';
+    xhr.getResponseHeader = (name: string) =>
+      mock.headers[String(name).toLowerCase()] ?? null;
+
     try {
       // dispatchEvent 同时触发 addEventListener 和 onload 两种写法
       xhr.dispatchEvent(new Event('readystatechange'));
@@ -484,7 +661,7 @@ function fulfillXhr(xhr: XMLHttpRequest, mock: MockResponse, url: string): void 
     } catch {
       /* ignore */
     }
-  }, mock.delayMs);
+  });
 }
 
 function attachCaptureListener(xhr: XMLHttpRequest, meta: XhrMeta, replay: ReplaySnapshot): void {
@@ -536,6 +713,8 @@ function statusTextOf(status: number): string {
     200: 'OK',
     201: 'Created',
     204: 'No Content',
+    205: 'Reset Content',
+    304: 'Not Modified',
     400: 'Bad Request',
     401: 'Unauthorized',
     403: 'Forbidden',

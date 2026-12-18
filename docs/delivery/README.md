@@ -4,6 +4,7 @@
 
 | 日期 | 快照 | 用途 |
 | --- | --- | --- |
+| 2026-12-18 | [1.0.5-beta 拦截引擎取消、超时与空响应体状态码保真修复](./snapshots/2026-12-18-project-status.md) | 修复 Fetch `204`/`205`/`304` 构造崩溃，补齐 Fetch `AbortSignal` 与 XHR `abort()`/`xhr.timeout` 及延迟期 `readyState` 生命周期，补齐单测回归 |
 | 2026-12-11 | [1.0.4-beta MCP 强制脱敏边界加固](./snapshots/2026-12-11-project-status.md) | 封堵截断残缺 JSON、数组/顶层字符串、URL 同名参数/userinfo/hash 片段与深层嵌套对象的脱敏逃逸，同时收紧 18 位身份证匹配避免误伤雪花 ID，补齐单测与 E2E 回归 |
 | 2026-12-04 | [1.0.3-beta 非默认端口域名匹配与页面规则识别修复](./snapshots/2026-12-04-project-status.md) | 统一 `host:port` 在匹配引擎、遮蔽校验、Popup 本页规则与 MCP 页面上下文中的端口语义，补齐单测与 E2E 回归 |
 | 2026-12-03 | [1.0.2-beta 域名感知的规则遮蔽与冲突检测修复](./snapshots/2026-12-03-project-status.md) | 修复多域名/多项目同路径规则遮蔽与重复冲突误报，补齐单测与 MCP E2E 回归 |
